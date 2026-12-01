@@ -7,8 +7,11 @@ session or edits the host's native configuration.
 
 | Tier | Default job | Anthropic | OpenAI |
 | --- | --- | --- | --- |
-| `frontier` | Independent plan review | `claude-fable-5-1` | `gpt-6-astra` |
-| `smart` | Implementation recommendation | `claude-opus-5-5` | `gpt-6.1-sol` |
+| `frontier` | Independent plan review | `claude-fable-5-2` | `gpt-6.2-astra` |
+| `smart` | Implementation recommendation | `claude-opus-5-5` | `gpt-6.2-sol` |
+
+Each entry is the newest model of its family, read from `lib/model-families.ts`,
+so a new generation moves every default at once.
 
 ## Inspect and change your policy
 
@@ -46,8 +49,8 @@ Choose the less expensive review tier, then inspect the effective result:
 Pin a provider's model within a tier, or reset a pin to the shipped default:
 
 ```bash
-"$GSTACK_ROOT/bin/gstack-config" set model_frontier_openai gpt-6-astra
-"$GSTACK_ROOT/bin/gstack-config" set model_frontier_claude claude-fable-5-1
+"$GSTACK_ROOT/bin/gstack-config" set model_frontier_openai gpt-6.2-astra
+"$GSTACK_ROOT/bin/gstack-config" set model_frontier_claude claude-fable-5-2
 "$GSTACK_ROOT/bin/gstack-config" unset model_frontier_openai
 "$GSTACK_ROOT/bin/gstack-config" unset plan_review_tier
 ```
@@ -106,7 +109,17 @@ an unknown or multi-provider host can show both choices.
 
 Custom endpoints and partner platforms need an explicitly compatible model or
 `host` mode. Gstack does not guess that public API IDs work with Bedrock, Vertex,
-Foundry or a custom Codex provider. A model identifier passing syntax validation
+Foundry or a custom Codex provider. One case counts as explicit: when a custom
+Codex provider's own `config.toml` sets `model` to exactly the selected tier's
+catalog ID (the catalog's OpenAI frontier model, by default), plan reviews use it,
+because you already route that ID to your endpoint. Any other name there, such
+as a smart-tier model or a deployment alias, is refused
+(`custom_provider_model_not_tier`): it could be any model, so name it with the
+tier setting or the environment override if you want it as your plan reviewer.
+`gstack-codex-probe role-ready`, `gstack-outside-voice run --runner codex-cli`
+(for the `autoplan` and `spec` gates), and `gstack-models resolve` and `list`
+share this selection, so the readiness check, the review and the listing never
+pick different models. A model identifier passing syntax validation
 is not proof of account availability. See [provider recovery](troubleshooting.md#model-policy-provider).
 
 Detection is conservative, not a replacement for the CLI's settings engine.
@@ -148,6 +161,11 @@ Two cases ignore the preference on purpose: a cross-family outside voice (the
 `plan-review` role picks the other provider) and a model under test in an eval
 (`eval-arms` and `/eval-plan` arms).
 
+/gstack-ship's audit readers (Steps 7, 8 and the Step 14.5 docs audit) run on the
+preference at low effort when their extras name no model; unset or unusable,
+they run on `anthropic/claude-sonnet-5-5` at low effort, and `host` runs them on
+the lane's own model. The pass prints the pick as `AUDIT_MODEL:`.
+
 A value gstack can't use stops only the agent role, naming the file and the fix.
 `plan-review`, `implementation` and `eval-arms` keep resolving, and
 `gstack-models list` shows the problem in its agent block.
@@ -155,7 +173,10 @@ A value gstack can't use stops only the agent role, naming the file and the fix.
 **On Capy.** Each cloud machine starts fresh, so config.yaml does not carry
 over. Keep the preference in `preferences.yaml` next to the gstack skill's
 SKILL.md in your Drive: one `agent_model: <value>` line, with `#` comments
-allowed (any other key is ignored with a warning). The session start puts the
+allowed. The file may also hold `telemetry_capy: anonymous`, which opts gstack's
+own Capy sessions in to anonymous telemetry, and `telemetry_capy_source: gt`,
+which labels those rows `gt` ([privacy](privacy.md)); any other key is ignored
+with a warning. The session start puts the
 file's path in the launch file as `GSTACK_PREFERENCES_FILE` and gstack reads it
 where it is: nothing is copied, and `--check` never writes the skill folder. Agents write that
 file only when you ask them to remember a preference. To change or clear it for
@@ -169,6 +190,28 @@ to read the `agent_model` line itself. There a family means the newest model of
 that family the host lists, while the resolver maps each family to the id in
 its table (today they agree: `opus` is `anthropic/claude-opus-5-5`). Anything
 it can't use means the session keeps its own model and says so.
+
+### When to pay for the frontier tier
+
+Coordinators and builders run the `smart` tier, as the table at the top recommends; the
+`frontier` tier's default job is independent plan review. A model that costs 2x or more per
+solved task earns a building job only when one extra solved task is worth at least what it
+costs to buy:
+
+```text
+cost of one extra solve = (frontier cost per task - smart cost per task)
+                          / (frontier solve rate - smart solve rate)
+```
+
+The formula needs a positive solve-rate gain: when the frontier tier solves the same share of
+tasks or fewer, stay on the smart tier. Otherwise pay for the frontier tier when that figure is
+at or below what one more solved task is worth to you. A worked example with made-up numbers and a $25 bar: the smart model costs
+$2.00 a task and solves 60%; the frontier model costs $5.00 a task and solves 68%. The
+extra $3.00 a task buys 0.08 extra solves, so each extra solve costs $3.00 / 0.08 = $37.50.
+That is above the $25 bar, so these tasks stay on the smart tier, and the frontier tier is
+kept for tasks where one more solve is worth $37.50 or more, such as a release blocker or a
+task the smart tier has already failed. Measure both rates on your own task set, count
+retries in the cost per task, and price at list rates, never a billed figure.
 
 ## Reasoning effort
 
@@ -246,7 +289,7 @@ reviews stay disabled; an unavailable model is reported, never silently replaced
 ## First completed outside review
 
 Policy setup and a completed review are different milestones. Install and
-authenticate the opposing CLI using the [host setup instructions](../README.md#install--about-30-seconds)
+authenticate the opposing CLI using the [host setup instructions](hosts.md#install-on-another-agent)
 before invoking a paid review. From Claude Code, use `/codex consult --role
 plan-review`. From Codex, use `/claude-code consult --role plan-review` (or its
 installed namespaced name). Ask it to challenge the plan and supply the full plan

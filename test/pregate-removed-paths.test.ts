@@ -229,6 +229,58 @@ describe('removed paths in lanes (#3529)', () => {
       expect(r.removed[0]).toContain('files naming it run: test/curation.test.js');
     });
 
+    const RETRY_TEST = "const test = require('node:test');\nconst assert = require('node:assert');\ntest('retry', () => assert.ok(true));\n";
+    const withDeps = (deps: Record<string, string[]>) => ({ ...BASE_PREGATE, dependencies: { ...BASE_PREGATE.dependencies, ...deps } });
+    // Value: protects=a removed test that already maps to another test (a dependencies entry or a remaining test that names its path) still
+    //   runs the tests of the files that name it, so a stale curation entry fails loudly instead of passing; fails_when=the mapped-test early
+    //   return skips the files-naming-it check again (#3536: pregate exited 0 running only the mapped test); why_new=#3534 covered only
+    //   unmapped removals; seam=none; no_claim=Markdown namers (excluded as before)
+    test.each([
+      ['deleted test mapped by a dependencies entry', { 'test/util.test.js': ['test/retry.test.js'] }, {}, (repo: FixtureRepo) => commit(repo, { 'test/util.test.js': null })],
+      ['deleted test named by a remaining test', {}, { 'test/retry.test.js': RETRY_TEST + "const OLD = 'test/util.test.js';\n" }, (repo: FixtureRepo) => commit(repo, { 'test/util.test.js': null })],
+      ['test renamed to a test whose old name a dependencies entry maps', { 'test/util.test.js': ['test/retry.test.js'] }, {}, (repo: FixtureRepo) => move(repo, 'test/util.test.js', 'test/util2.test.js')],
+    ])('a %s still runs the tests of the files that name it (#3536)', (_how, deps, files, change) => {
+      const repo = fixture({ pregate: withDeps(deps), baseFiles: { 'scripts/curation.js': CURATION, 'test/curation.test.js': CURATION_TEST, 'test/retry.test.js': RETRY_TEST, ...files } });
+      change(repo);
+      const r = lanes(repo);
+      expect(r.ran).toContain('test/curation.test.js');
+      expect(r.ran).toContain('test/retry.test.js');
+      expect(r.check.status).toBe('fail');
+    });
+
+    test('a mapped removed test that an untested file still names fails closed; its dependencies key alone is not a namer (#3536)', () => {
+      const repo = fixture({ pregate: withDeps({ 'test/util.test.js': ['test/retry.test.js'] }), baseFiles: { 'test/retry.test.js': RETRY_TEST, 'ci/skip-list.txt': 'test/util.test.js\n' } });
+      commit(repo, { 'test/util.test.js': null });
+      const r = lanes(repo);
+      expect(r.check.code).toBe('PREGATE_NO_LANE');
+      expect(r.check.detail).toContain('test/util.test.js');
+      const control = fixture({ pregate: withDeps({ 'test/util.test.js': ['test/retry.test.js'] }), baseFiles: { 'test/retry.test.js': RETRY_TEST } });
+      commit(control, { 'test/util.test.js': null });
+      const c = lanes(control);
+      expect(c.check.status).toBe('pass');
+      expect(c.ran).toContain('test/retry.test.js');
+    });
+
+    // Value: protects=.gstack/pregate.json still counts as naming a removed test it lists as the only test of a dependencies entry, while a
+    //   listed test beside a surviving one, or a list naming another directory's same-named test, does not refuse the deletion;
+    //   fails_when=the dependencies map is dropped wholesale from the namer check, or any same-basename path counts as a mention;
+    //   why_new=only the key-only case was covered; seam=none; no_claim=other policy keys
+    test.each([
+      ['the only listed test of a dependencies entry', { 'scripts/build.js': ['test/util.test.js'] }, {}, 'fail', 'test/util.test.js'],
+      ['a listed test beside one that still exists', { 'scripts/build.js': ['test/util.test.js', 'test/retry.test.js'] }, {}, 'pass', 'test/util.test.js'],
+      ['a same-named test in another directory', {}, { 'ci/skip-list.txt': 'packages/b/util.test.js\n' }, 'pass', 'test/util.test.js'],
+      ['the only listed test of an entry, under another directory', { 'scripts/build.js': ['packages/b/util.test.js'] }, {}, 'pass', 'test/util.test.js'],
+      ['its own path in a directory with a space', {}, { 'ci/skip-list.txt': 'test/e2e suite/util.test.js\n' }, 'fail', 'test/e2e suite/util.test.js'],
+      ['its own path in a $-named directory', {}, { 'ci/skip-list.txt': 'test/$id/util.test.js\n' }, 'fail', 'test/$id/util.test.js'],
+    ] as [string, Record<string, string[]>, Record<string, string>, string, string][])('a mapped removed test named as %s', (_how, deps, files, status, gone) => {
+      const repo = fixture({ pregate: withDeps({ [gone]: ['test/retry.test.js'], ...deps }), baseFiles: { 'test/retry.test.js': RETRY_TEST, [gone]: RETRY_TEST, ...files } });
+      commit(repo, { [gone]: null });
+      const r = lanes(repo);
+      expect(r.check.status).toBe(status);
+      if (status === 'fail') expect(r.check.code).toBe('PREGATE_NO_LANE');
+      else expect(r.ran).toContain('test/retry.test.js');
+    });
+
     test.each([
       ['an extensionless path in package.json', 'test/util.test.js', { 'package.json': '{ "name": "fixture", "scripts": { "smoke": "node --test test/util.test" } }\n' }],
       ['a dotted module name in a Makefile', 'tests/test_alpha.py', { 'tests/__init__.py': '', 'tests/test_alpha.py': 'import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n', 'Makefile': 'smoke:\n\tpython3 -m unittest tests.test_alpha\n' }],
@@ -253,6 +305,66 @@ describe('removed paths in lanes (#3529)', () => {
       expect(r.removed).toEqual([]);
       const explain = runBin(repo, 'gstack-pregate', ['--base', 'main', '--allow-repo-commands', '--stage', 'tests', '--explain']);
       expect(explain.out + explain.err).toContain('test/util.test.js: removed, but still named by scripts/skip-list.txt, which no test covers');
+    });
+
+    function linkOnMain(repo: FixtureRepo, links: Record<string, string>) {
+      repo.git('checkout', '-q', 'main');
+      for (const [link, target] of Object.entries(links)) {
+        fs.mkdirSync(path.dirname(path.join(repo.work, link)), { recursive: true });
+        fs.symlinkSync(target, path.join(repo.work, link));
+      }
+      repo.git('add', '-A');
+      repo.git('commit', '-q', '-m', 'links');
+      repo.git('push', '-q', 'origin', 'main');
+      repo.git('checkout', '-q', '-B', 'feature', 'main');
+    }
+
+    test.each([
+      ['beside it', 'test/current.test.js', 'util.test.js'],
+      ['in another directory', 'smoke/current.test.js', '../test/util.test.js'],
+      ['through a path that leaves and re-enters its directory', 'test/sub/latest.test.js', '../../test/./util.test.js'],
+      ['by an absolute path inside the repository', 'test/abs.test.js', '<root>/test/util.test.js'],
+    ])('a removed test a tracked symlink %s still points at fails closed (#3538)', (_where, link, target) => {
+      const repo = fixture();
+      linkOnMain(repo, { [link]: target.replace('<root>', fs.realpathSync(repo.work)) });
+      commit(repo, { 'test/util.test.js': null });
+      const r = lanes(repo);
+      expect(r.check.code).toBe('PREGATE_NO_LANE');
+      expect(r.removed).toEqual([]);
+      const explain = runBin(repo, 'gstack-pregate', ['--base', 'main', '--allow-repo-commands', '--stage', 'tests', '--explain']);
+      expect(explain.out + explain.err).toContain(`test/util.test.js: removed, but a symlink still points at it: ${link}`);
+    });
+
+    test('a removed test a symlink reaches through a linked directory, or an untracked symlink points at, fails closed (#3538)', () => {
+      const repo = fixture();
+      linkOnMain(repo, { 'alias': 'test', 'smoke/current.test.js': '../alias/util.test.js' });
+      commit(repo, { 'test/util.test.js': null });
+      fs.symlinkSync('../test/util.test.js', path.join(repo.work, 'smoke/new.test.js'));
+      const r = lanes(repo);
+      expect(r.check.code).toBe('PREGATE_NO_LANE');
+      expect(r.removed).toEqual([]);
+      const explain = runBin(repo, 'gstack-pregate', ['--base', 'main', '--allow-repo-commands', '--stage', 'tests', '--explain']);
+      expect(explain.out + explain.err).toContain('test/util.test.js: removed, but a symlink still points at it: smoke/current.test.js smoke/new.test.js');
+    });
+
+    test('a removed test a dependencies entry maps to a surviving test still fails closed while a symlink points at it (#3538)', () => {
+      const repo = fixture({ pregate: { ...BASE_PREGATE, dependencies: { ...BASE_PREGATE.dependencies, 'test/util.test.js': ['test/retry.test.js'] } } });
+      linkOnMain(repo, { 'test/current.test.js': 'util.test.js' });
+      commit(repo, { 'test/util.test.js': null });
+      const r = lanes(repo);
+      expect(r.check.code).toBe('PREGATE_NO_LANE');
+      expect(r.check.detail).toContain('test/util.test.js');
+    });
+
+    test('a symlink to another test, one removed with its target, one repointed before staging, or an absolute one outside the repo does not refuse (#3538)', () => {
+      const repo = fixture({ baseFiles: { 'test/util-v2.test.js': UTIL_V2 } });
+      linkOnMain(repo, { 'test/other.test.js': 'util-v2.test.js', 'test/current.test.js': 'util.test.js', 'test/moved.test.js': 'util.test.js', 'abs.test.js': '/test/util.test.js' });
+      commit(repo, { 'test/util.test.js': null, 'test/current.test.js': null });
+      fs.rmSync(path.join(repo.work, 'test/moved.test.js'));
+      fs.symlinkSync('util-v2.test.js', path.join(repo.work, 'test/moved.test.js'));
+      const explain = runBin(repo, 'gstack-pregate', ['--base', 'main', '--allow-repo-commands', '--stage', 'tests', '--explain']);
+      expect(explain.out + explain.err).not.toContain('still points at it');
+      expect(lanes(repo).removed.some(l => l.startsWith('removed (no lane owed): test/util.test.js'))).toBe(true);
     });
 
     test('a rename into a waived path does not waive the old name: package.json renamed to Markdown fails closed', () => {

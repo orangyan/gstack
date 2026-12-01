@@ -10,7 +10,7 @@
  * land: `guards` (field wave CD1); ratchets, lint, links, hermetic, patches
  * and integrator later.
  */
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from '../spawn-sync';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -18,9 +18,10 @@ import { ARTIFACT_SCHEMAS, checkSchema, type PregateException, type PregateFile,
 import { wtreeFingerprint, type WtreeResult } from '../script-invocation';
 import { resolveStateRoot } from '../state-root';
 import { guardsCheck } from './checks/guards';
-import { findCarry } from '../ci-carry';
+import { findCarry, importedTestLines } from '../ci-carry';
 import { clearHint, fromRunProfiles, lanesCheck, parseRemoteReport, REMOTE_GATE_LANE, remoteReportProblem, treeMismatch } from './checks/lanes';
 import { literalsCheck } from './checks/literals';
+import { policyFloorCheck } from './checks/policy-floor';
 import { regenCheck } from './checks/regen';
 import { secretsCheck } from './checks/secrets';
 import { straysCheck } from './checks/strays';
@@ -31,11 +32,11 @@ import { baseBranchOf, baseMismatchFix, describeSubstitution, substituteStampOnl
 import { EXCEPTION_RECEIPT, exceptionProblem, exceptionSummary, flakyDecision, flakyRuns, parseCases, redRunChanged, type FailureDeps, type FlakyInput } from './flaky-exception';
 import { buildRunCheck } from './run-check';
 import { resolveBaseBranch } from '../ship-policy';
-import { parseRunReceipt, parseRunRef, runChanged, runReceiptFields, uncoveredFiles, verifyRun, type ApiJob, type ApiRun, type RemoteGateRuns, type RunDeps, type RunEvidence, type RunProfile } from '../run-evidence';
+import { parseRunReceipt, parseRunRef, runChanged, runReceiptFields, skipRefusal, uncoveredFiles, verifyRun, type ApiJob, type ApiRun, type BaseMove, type RemoteGateRuns, type RunDeps, type RunEvidence, type RunProfile } from '../run-evidence';
 import type { CheckDef, CheckResult, PregateContext, Stage } from './types';
 import { displayNamePattern, workflowCallers } from './workflows';
 
-export const CHECKS: readonly CheckDef[] = [regenCheck, secretsCheck, straysCheck, literalsCheck, timingCheck, guardsCheck, lanesCheck];
+export const CHECKS: readonly CheckDef[] = [regenCheck, secretsCheck, straysCheck, literalsCheck, policyFloorCheck, timingCheck, guardsCheck, lanesCheck];
 export const CHECK_IDS = CHECKS.map(c => c.id);
 export const PREGATE_OUT_REL = '.gstack/tmp/pregate.json';
 /** Where `--stage guards` (the pre-push housekeeping guards) writes by default, so it never replaces the full run's file. */
@@ -58,8 +59,8 @@ export function applyDowngrades(ctx: PregateContext, result: CheckResult, def: C
 
 /**
  * The tests stage's automatic `--from-run` (GSTA-258): when the base branch declares run profiles and no run was named,
- * the newest verified CI run at HEAD's clean tree under a profile for this OS becomes `ctx.fromRun`, so its tree.json
- * files count as passed and only the rest run (on a small machine, an all-covered selection records no remote gate
+ * the newest verified CI run at HEAD's clean tree under each profile for this OS goes into `ctx.fromRun`, so the tree.json
+ * files of every one of them count as passed and only the rest run (on a small machine, an all-covered selection records no remote gate
  * obligation). Returns the CI_CARRY line, or null when the base declares no profiles. Security scans, guards and the
  * preflight stage are never carried.
  */
@@ -74,12 +75,17 @@ export function autoCarry(ctx: PregateContext): string | null {
   if (!names.length) return none('no_profile: no base run profile for this OS covers a lane this machine runs');
   const wtree = () => { const fp = wtreeFingerprint({ cwd: ctx.repoRoot }); return 'tree' in fp ? fp.tree : null; };
   const refusals: string[] = [];
+  const runs: Array<{ ref: string; profile: string }> = [];
+  const receipts: string[] = [];
   for (const name of names) {
     const v = findCarry(check, { profiles: [name], head: ctx.head, tree, wtree });
-    if (v.ok) { ctx.fromRun = { ref: String(v.runs[0]!.run_id), check }; return `CI_CARRY: accepted ${v.receipt}`; }
-    refusals.push(`${v.reason}: ${v.detail}`);
+    if (!v.ok) { refusals.push(`${v.reason}: ${v.detail}`); continue; }
+    runs.push({ ref: String(v.runs[0]!.run_id), profile: name });
+    receipts.push(v.receipt);
   }
-  return none(refusals.join(' | '));
+  if (!runs.length) return none(refusals.join(' | '));
+  ctx.fromRun = { ref: (runs.find(r => check.gateRuns?.profiles.includes(r.profile)) ?? runs[0]!).ref, check, runs };
+  return `CI_CARRY: accepted ${receipts.join(' + ')}`;
 }
 
 const git = (cwd: string, args: string[]): string | null => {
@@ -127,7 +133,7 @@ function carryGate(ctx: PregateContext, file: PregateFile): string | null {
   const check = ctx.fromRun.check as RunCheck;
   if (!check.gateRuns) return null;
   const view: PregateFile = { ...file, requires_remote: file.requires_remote!.map(r => (r === gate ? { ...r, tests: [...new Set([...carried, ...r.tests])] } : r)) };
-  const d = clearByRuns(view, REMOTE_GATE_LANE, [ctx.fromRun.ref], check, ctx.repoRoot);
+  const d = clearByRuns(view, REMOTE_GATE_LANE, [ctx.fromRun.ref], check, ctx.repoRoot, undefined, ctx.allowRepoCommands, ctx.base);
   if (!('receipt' in d)) return `CI_CARRY: ${REMOTE_GATE_LANE} stays uncleared (${d.message})`;
   clearObligation(file, REMOTE_GATE_LANE, d.receipt, 'ci-carry', d.substitution);
   return `CI_CARRY: cleared ${REMOTE_GATE_LANE} ${d.receipt}`;
@@ -162,7 +168,7 @@ export function renderTable(file: PregateFile, opts: { lines?: boolean } = { lin
   return [
     `stage      check     status            time  detail`,
     ...rows, ...body, ...clocks, ...remote,
-    `PREGATE: ${file.verdict} tree=${file.tree.slice(0, 12)} head=${(file.head ?? '').slice(0, 12)} checks=${file.checks.length}`,
+    `PREGATE: ${file.verdict} tree=${file.tree.slice(0, 12)} head=${(file.head ?? '').slice(0, 12)} checks=${file.checks.length} of ${CHECK_IDS.length}`,
   ].join('\n') + '\n';
 }
 
@@ -212,14 +218,19 @@ export interface Verification { ok: boolean; code?: 'PREGATE_STALE' | 'PREGATE_R
 /**
  * Publication check: the recorded tree must equal the tree now (results
  * current after final generation and stamping), no check may be fail or
- * incomplete, and every requires-remote obligation needs its receipt. The
+ * incomplete, every requires-remote obligation needs its receipt, and the
+ * record must hold every registered check (a `--only` or `--stage` run is
+ * not a full pass). The
  * user-owned policy behind the run (or its absence, under the defaults) must
  * still hold, since it lives outside the tree.
  */
-export function verifyPregate(repoRoot: string, file: PregateFile, treeNow: WtreeResult = wtreeFingerprint({ cwd: repoRoot })): Verification {
+export function verifyPregate(repoRoot: string, file: PregateFile, treeNow: WtreeResult = wtreeFingerprint({ cwd: repoRoot }), base?: string): Verification {
   const uncleared = (file.requires_remote ?? []).filter(r => !r.receipt);
   const treeCurrent = 'tree' in treeNow && treeNow.tree === file.tree;
   if (!treeCurrent) return { ok: false, code: 'PREGATE_STALE', message: `pregate.json was recorded against tree ${file.tree.slice(0, 12)}; ${'tree' in treeNow ? `the tree is now ${treeNow.tree.slice(0, 12)}` : `the tree cannot be fingerprinted now (${treeNow.error})`}`, current: false, uncleared };
+  const recordedBase = base === undefined ? null : baseBranchOf(file.base);
+  const shipBase = base?.replace(/^origin\//, '');
+  if (recordedBase && recordedBase !== shipBase) return { ok: false, code: 'PREGATE_STALE', message: `pregate.json was recorded against origin/${recordedBase}, but this ships against origin/${shipBase}; its checks and clears used origin/${recordedBase}'s policy and run profiles`, current: false, uncleared };
   const policyChange = userPolicyChange(file);
   if (policyChange) return { ok: false, code: 'PREGATE_STALE', message: policyChange, current: false, uncleared };
   const current = true;
@@ -244,6 +255,8 @@ export function verifyPregate(repoRoot: string, file: PregateFile, treeNow: Wtre
   // A flaky exception was granted for one head, tree, run attempt and case list; recorded for another, or edited, it clears nothing.
   const exception = exceptionProblem(file);
   if (exception) return { ok: false, code: 'PREGATE_REMOTE_UNCLEARED', message: exception, current, uncleared: [] };
+  const missing = CHECK_IDS.filter(id => !file.checks.some(c => c.id === id));
+  if (missing.length) return { ok: false, code: 'PREGATE_INCOMPLETE', message: `pregate.json holds checks=${CHECK_IDS.length - missing.length} of ${CHECK_IDS.length} (missing: ${missing.join(', ')}); a --only or --stage run is not a full pass: run gstack-pregate --allow-repo-commands with neither at tree ${file.tree.slice(0, 12)}`, current, uncleared };
   const substituted = (file.requires_remote ?? []).filter(r => r.substitution).map(r => `${r.lane}: ${describeSubstitution(r.substitution!)}`);
   const excepted = exceptionSummary(file);
   return { ok: true, message: `pregate ${file.verdict} is current for tree ${file.tree.slice(0, 12)}${substituted.length ? `; ${substituted.join('; ')}` : ''}${excepted ? `; ${excepted}` : ''}`, current, uncleared };
@@ -270,9 +283,9 @@ function userPolicyChange(file: PregateFile): string | null {
   return `${absent} now holds a user-owned policy, and pregate.json was recorded under the defaults; rerun gstack-pregate`;
 }
 
-export interface ClearInput { runUrl?: string; bundleLane?: string; receiptPath?: string; runs?: string[]; evidence?: RunCheck; flaky?: FlakyInput }
+export interface ClearInput { runUrl?: string; runUrls?: string[]; bundleLane?: string; receiptPath?: string; runs?: string[]; evidence?: RunCheck; flaky?: FlakyInput; allowRepoCommands?: boolean; /** The branch whose run profiles `evidence` holds (gstack-pregate clear: the record's own); absent, origin/HEAD's. */ base?: string }
 /** What a run clear needs: the base branch's run profiles, the verifier's dependencies, the clock, and the remote gate's inventory. */
-export interface RunCheck { repo: string; deps: RunDeps; profiles: Record<string, RunProfile>; gateRuns: RemoteGateRuns | null; now: Date; unchanged?: (p: RunProfile) => string | null; inventory: (command: string, tree: string, selected?: string[]) => string[] | { error: string }; failures?: FailureDeps }
+export interface RunCheck { repo: string; deps: RunDeps; profiles: Record<string, RunProfile>; gateRuns: RemoteGateRuns | null; now: Date; unchanged?: (p: RunProfile, head?: string) => string | null; docsOnly?: (head: string) => boolean; dispatchable?: (p: RunProfile) => boolean; onlyBaseMoved?: (merge: string, head: string) => BaseMove; inventory: (command: string, tree: string, selected?: string[]) => string[] | { error: string }; failures?: FailureDeps }
 export type ClearDecision = { receipt: string; attested: boolean; substitution?: PregateReceiptSubstitution; exception?: PregateException } | { refused: 'usage' | 'PREGATE_RECEIPT_INVALID'; message: string; fix?: string };
 
 /**
@@ -298,48 +311,68 @@ export type ClearDecision = { receipt: string; attested: boolean; substitution?:
  * base declares remote_gate_runs. `flaky` (`--flaky-exception`) takes runs with failures the same way under an owner's
  * grant (lib/pregate/flaky-exception.ts).
  */
+const expandRunRefs = (refs: readonly string[]): string[] => refs.flatMap(r => {
+  const t = r.trim();
+  const parts = t.split(/,(?=\s*(?:https?:\/\/|\d+(?:\s*,|\s*$)))/i).map(s => s.trim());
+  return parts.length > 1 && (parts[0]!.search(/[?#]/) < 0 || /^https?:\/\//i.test(parts[1]!)) ? parts : [t];
+});
+
+/** Public-safe receipt reference for pregate.json: repo-relative inside repoRoot, basename outside (never a home directory path). */
+function receiptRef(receiptPath: string, repoRoot: string): string {
+  const abs = path.resolve(receiptPath);
+  const rel = path.relative(path.resolve(repoRoot), abs);
+  const safe = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel.split(path.sep).join('/') : path.basename(abs);
+  return (safe || 'receipt').replace(/\s+/g, '_');
+}
+
 export function clearDecision(file: PregateFile, lane: string, input: ClearInput, repoRoot: string): ClearDecision {
   const list = file.requires_remote ?? [];
   const target = list.find(r => r.lane === lane);
   if (!target) return { refused: 'usage', message: `no requires-remote obligation named ${lane}; obligations: ${list.map(r => r.lane).join(', ') || '(none)'}` };
+  const rawRunUrls = [...(input.runUrls ?? []), ...(input.runUrl !== undefined ? [input.runUrl] : [])];
   if (input.flaky) {
     const cases = parseCases(input.flaky.cases);
     if (!Array.isArray(cases)) return cases;
-    const refs = [...(input.runs ?? []), ...(input.runUrl ? [input.runUrl] : [])];
+    const refs = expandRunRefs([...(input.runs ?? []), ...rawRunUrls]);
     if (!refs.length) return { refused: 'usage', message: '--flaky-exception needs --run <id|url>: an exception reads GitHub Actions runs' };
     if (!input.flaky.pr) return { refused: 'usage', message: '--flaky-exception needs --pr <n>, the pull request the grant binds' };
-    return clearByRuns(file, lane, refs, input.evidence, repoRoot, { ...input.flaky, cases });
+    return clearByRuns(file, lane, refs, input.evidence, repoRoot, { ...input.flaky, cases }, input.allowRepoCommands, input.base);
   }
   const profiled = input.evidence && (lane === REMOTE_GATE_LANE ? input.evidence.gateRuns : input.evidence.profiles[lane]);
-  if (input.runs?.length || (input.runUrl && profiled)) return clearByRuns(file, lane, [...(input.runs ?? []), ...(input.runUrl ? [input.runUrl] : [])], input.evidence, repoRoot);
+  if (input.runs?.length || (rawRunUrls.length && profiled)) return clearByRuns(file, lane, expandRunRefs([...(input.runs ?? []), ...rawRunUrls]), input.evidence, repoRoot, undefined, input.allowRepoCommands, input.base);
   if (input.bundleLane && profiled && lane !== REMOTE_GATE_LANE) return { refused: 'usage', message: `${lane} has a run profile on the base branch; clear it with --run <id|url>, which verifies the run` };
   if (target.lane === REMOTE_GATE_LANE) {
     if (!input.receiptPath) return { refused: 'usage', message: `${lane} clears only with --receipt <file> holding the remote gate's PREGATE_REMOTE: tree=… tests=… failed=… line (a run URL is not checkable); or rerun gstack-pregate --remote` };
     let text: string;
     try { text = fs.readFileSync(input.receiptPath, 'utf8'); }
     catch (e: any) { return { refused: 'PREGATE_RECEIPT_INVALID', message: `cannot read ${input.receiptPath}: ${e.message}` }; }
-    const report = parseRemoteReport(text);
+    const lanesRows = [...text.matchAll(/^(?:tests|preflight) +lanes +(\S+)/gm)].map(m => m[1]);
+    if (/^ +lanes: +PREGATE_REMOTE: /m.test(text) && (!lanesRows.length || lanesRows.some(s => s !== 'requires-remote'))) return { refused: 'PREGATE_RECEIPT_INVALID', message: `${input.receiptPath} prints its PREGATE_REMOTE: line under a lanes check that is ${lanesRows.join(', ') || 'missing'}, not requires-remote, so the gate did not pass there; ${lane} stays uncleared` };
+    const report = parseRemoteReport(text.replace(/^ +lanes: +(?=PREGATE_REMOTE: )/gm, ''));
     if (!report) return { refused: 'PREGATE_RECEIPT_INVALID', message: `${input.receiptPath} has no PREGATE_REMOTE: line; ${lane} stays uncleared` };
     const own = remoteReportProblem(report, report.tree);
     if (own) return { refused: 'PREGATE_RECEIPT_INVALID', message: `${own}; ${lane} stays uncleared` };
-    const sub = treeSubstitution(file, report.tree, lane, repoRoot);
+    const sub = treeSubstitution(file, report.tree, lane, repoRoot, input.allowRepoCommands);
     if ('refused' in sub) return sub;
     const substitution = sub.substitution;
     const problem = remoteReportProblem(report, substitution ? report.tree : file.tree);
     if (problem) return { refused: 'PREGATE_RECEIPT_INVALID', message: `${problem}; ${lane} stays uncleared` };
     const accepted = substitution ? ` accepted-for=${file.tree.slice(0, 12)} stamp-only=${substitution.files.length}` : '';
-    return { receipt: `remote-gate tree=${report.tree.slice(0, 12)} tests=${report.tests}${accepted} receipt=${path.resolve(input.receiptPath)} sha256=${createHash('sha256').update(text).digest('hex').slice(0, 12)}`, attested: false, substitution };
+    return { receipt: `remote-gate tree=${report.tree.slice(0, 12)} tests=${report.tests}${accepted} receipt=${receiptRef(input.receiptPath, repoRoot)} sha256=${createHash('sha256').update(text).digest('hex').slice(0, 12)}`, attested: false, substitution };
   }
   if (input.receiptPath) return { refused: 'usage', message: `--receipt applies only to ${REMOTE_GATE_LANE}; clear ${lane} with --run-url <url>${target.workflow === 'test_backend' ? '' : ' or --bundle-lane <label>'}` };
+  const expandedRunUrls = expandRunRefs(rawRunUrls);
+  if (expandedRunUrls.length > 1) return { refused: 'usage', message: `${lane} accepts one --run-url; got ${expandedRunUrls.length}` };
+  const singleRunUrl = expandedRunUrls[0];
   if (target.workflow === 'test_backend') {
-    if (!input.runUrl) return { refused: 'usage', message: `${lane} clears with --run-url <url>` };
-    return { receipt: `attested:${input.runUrl}`, attested: true };
+    if (!singleRunUrl) return { refused: 'usage', message: `${lane} clears with --run-url <url>` };
+    return { receipt: `attested:${singleRunUrl}`, attested: true };
   }
-  if (input.runUrl && input.evidence) {
+  if (singleRunUrl && input.evidence) {
     const repo = input.evidence.repo;
     const invalid = (why: string, fix: string): ClearDecision => ({ refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=${why}; ${lane} stays uncleared`, fix });
-    const id = parseRunRef(input.runUrl.replace(/[?#].*$/, ''), repo);
-    if (id === null) return invalid(`run_ref_invalid — ${JSON.stringify(input.runUrl)} is not a run id or a run URL on ${repo}`, `pass the run's numeric id or https://github.com/${repo}/actions/runs/<id>`);
+    const id = parseRunRef(singleRunUrl.replace(/[?#].*$/, ''), repo);
+    if (id === null) return invalid(`run_ref_invalid — ${JSON.stringify(singleRunUrl)} is not a run id or a run URL on ${repo}`, `pass the run's numeric id or https://github.com/${repo}/actions/runs/<id>`);
     let run: ApiRun | null;
     try { run = input.evidence.deps.run(id); }
     catch (e: any) { return invalid(`api_error — reading run ${id} failed: ${String(e?.message ?? e).slice(0, 300)}`, `check gh auth status and that gh can read ${repo}'s Actions runs, then rerun the same clear`); }
@@ -356,31 +389,53 @@ export function clearDecision(file: PregateFile, lane: string, input: ClearInput
       return invalid(`workflow_mismatch — run ${id} attempt ${run?.run_attempt ?? '?'} ran ${run?.path ?? 'an unknown workflow'}, not ${want}${callers.length ? ` or a workflow that calls it (${names})` : ''}`, `clear ${lane} with a run of its own workflow${callers.length ? ` or of a workflow that calls it (${names})` : ''}: ${start}, then gstack-pregate clear --remote ${lane} --run-url <that run's URL>`);
     }
     const runOf = caller ?? { file: target.workflow, dispatch };
+    const at = `run ${id} attempt ${run.run_attempt} of ${runOf.file}`;
+    const fresh = `${runOf.dispatch ? `gh workflow run ${runOf.file} --ref <branch>` : `push a commit that starts ${runOf.file}`} at ${file.head ? file.head.slice(0, 12) : 'the head'}, then gstack-pregate clear --remote ${lane} --run-url <that run's URL>`;
+    if (run.head_sha !== file.head) return invalid(`head_mismatch — ${at} ran at ${(run.head_sha ?? '').slice(0, 12)}, not pregate.json's head ${file.head ? file.head.slice(0, 12) : '(none recorded)'}, and a ${caller ? 'caller run' : 'run'} clears ${target.workflow} only at that exact head`, file.head ? fresh : `rerun gstack-pregate at the head, then ${fresh}`);
+    if (caller && run.event === 'pull_request') return invalid(`merge_tested — ${at} is a pull_request run, which tested GitHub's merge of the head with its base, not the head itself`, fresh);
+    const tested = git(repoRoot, ['rev-parse', `${run.head_sha}^{tree}`]);
+    if (tested !== file.tree) return invalid(`tree_mismatch — ${at} tested tree ${(tested ?? 'unreadable').slice(0, 12)} at its head, not pregate.json's tree ${file.tree.slice(0, 12)}`, `commit what pregate.json recorded, rerun gstack-pregate, then ${fresh}`);
     const green = `then gstack-pregate clear --remote ${lane} --run-url <the green run's URL>`;
     if (run.status !== 'completed') return invalid(`run_in_progress — run ${id} attempt ${run.run_attempt} is ${run.status}`, `wait for run ${id} to finish green (or rerun ${runOf.file} if it fails), ${green}`);
     if (run.conclusion !== 'success') return invalid(`run_not_success — run ${id} attempt ${run.run_attempt} concluded ${run.conclusion}`, `rerun ${runOf.file} (gh run rerun ${id}${runOf.dispatch ? `, or gh workflow run ${runOf.file} --ref <branch>` : ''}), ${green}`);
+    const evidence = input.evidence;
+    let jobs: ApiJob[];
+    try { jobs = evidence.deps.jobs(id, run.run_attempt); }
+    catch (e: any) { return invalid(`api_error — reading run ${id}'s jobs failed: ${String(e?.message ?? e).slice(0, 300)}`, `check gh auth status and that gh can read ${repo}'s Actions runs, then rerun the same clear`); }
     if (caller) {
-      let jobs: ApiJob[];
-      try { jobs = input.evidence.deps.jobs(id, run.run_attempt); }
-      catch (e: any) { return invalid(`api_error — reading run ${id}'s jobs failed: ${String(e?.message ?? e).slice(0, 300)}`, `check gh auth status and that gh can read ${repo}'s Actions runs, then rerun the same clear`); }
       const named = caller.jobs.map(n => new RegExp(`^${displayNamePattern(n)}(?: \\([^)]*\\))? / ${displayNamePattern(jobName)}(?: \\([^)]*\\))?$`));
       if (!jobs.some(j => j.conclusion === 'success' && named.some(re => re.test(j.name)))) return invalid(`caller_job_skipped — run ${id} attempt ${run.run_attempt} of ${caller.file} has no successful job named ${caller.jobs.map(n => `"${n} / ${jobName}"`).join(' or ')}, so ${target.workflow} did not run in it`, `clear with a ${caller.file} run in which that job runs${caller.dispatch ? ` (gh workflow run ${caller.file} --ref <branch>)` : ''}, ${green}`);
+    } else {
+      const own = jobs.filter(j => new RegExp(`^${displayNamePattern(jobName)}(?: \\([^)]*\\))?$`).test(j.name));
+      const runsIt = `clear with a ${target.workflow} run in which that job runs${dispatch ? ` (gh workflow run ${target.workflow} --ref <branch>)` : ''}, ${green}`;
+      if (!jobName.replace(/\$\{\{.*?\}\}/g, '').trim()) return invalid(`job_missing — ${target.workflow}'s ${target.job} job is named only by an expression (${jobName}), so no job in ${at} can be matched to it`, `give the job a name with literal text, then ${runsIt}`);
+      if (!own.length) return invalid(`job_missing — ${at} has no job named "${jobName}", so ${lane} did not run in it`, runsIt);
+      const red = own.find(j => j.conclusion !== 'success' && j.conclusion !== 'skipped');
+      if (red) return invalid(`job_not_success — ${at}'s ${red.name} job concluded ${red.conclusion}`, `rerun it (gh run rerun ${id} --failed${dispatch ? `, or gh workflow run ${target.workflow} --ref <branch>` : ''}), ${green}`);
+      for (const j of own.filter(j => j.conclusion === 'skipped')) {
+        const whys = Object.values(evidence.profiles).filter(p => p.workflow === target.workflow && p.skippable?.jobs.includes(j.name)).map(p => skipRefusal(evidence.deps, run, jobs, p, j.name, evidence.unchanged, at));
+        if (!whys.includes(null)) return invalid(`job_skipped — ${whys[0] ?? `${at}'s ${j.name} job was skipped, and no run profile on the base branch names it skippable behind a gate`}`, runsIt);
+      }
     }
+    let moved: string | null;
+    try { moved = runChanged(evidence.deps, id, run.run_attempt); }
+    catch (e: any) { return invalid(`api_error — reading run ${id} again failed: ${String(e?.message ?? e).slice(0, 300)}`, `check gh auth status and that gh can read ${repo}'s Actions runs, then rerun the same clear`); }
+    if (moved) return invalid(`run_changed — ${moved}`, `wait for run ${id} to finish green, ${green}`);
     return { receipt: `https://github.com/${repo}/actions/runs/${id}/attempts/${run.run_attempt}`, attested: false };
   }
-  const receipt = input.runUrl ?? (input.bundleLane ? `bundle-lane:${input.bundleLane}` : undefined);
+  const receipt = singleRunUrl ?? (input.bundleLane ? `bundle-lane:${input.bundleLane}` : undefined);
   if (!receipt) return { refused: 'usage', message: `${lane} clears with --run-url <url> or --bundle-lane <label>` };
   return { receipt, attested: false };
 }
 
 /** The stamp-only substitution that lets a receipt for `gatedTree` clear pregate.json's tree, none when the trees are equal, or the refusal. */
-function treeSubstitution(file: PregateFile, gatedTree: string, lane: string, repoRoot: string): { substitution?: PregateReceiptSubstitution } | Extract<ClearDecision, { refused: string }> {
+function treeSubstitution(file: PregateFile, gatedTree: string, lane: string, repoRoot: string, allowRepoCommands = false): { substitution?: PregateReceiptSubstitution } | Extract<ClearDecision, { refused: string }> {
   if (gatedTree === file.tree) return {};
   // The stamp rule is the ship's own base branch's policy (origin/HEAD, as regate reads it), never a branch the artifact names.
   const base = resolveBaseBranch(repoRoot);
   const recorded = baseBranchOf(file.base);
   if (recorded && recorded !== base) return { refused: 'PREGATE_RECEIPT_INVALID', message: `${treeMismatch(gatedTree, file.tree)}; pregate.json was recorded against origin/${recorded}, not this repository's base origin/${base}, so the stamp rule that would class the difference is not the base's; ${lane} stays uncleared`, fix: baseMismatchFix(repoRoot, base, recorded) };
-  const s = substituteStampOnlyTree(repoRoot, base, gatedTree, file.tree);
+  const s = substituteStampOnlyTree(repoRoot, base, gatedTree, file.tree, { allowRepoCommands, head: file.head });
   if ('problem' in s) return { refused: 'PREGATE_RECEIPT_INVALID', message: `${s.problem}; ${lane} stays uncleared`, fix: s.fix };
   return { substitution: s.substitution };
 }
@@ -392,22 +447,23 @@ function treeSubstitution(file: PregateFile, gatedTree: string, lane: string, re
  * does not run (never an inventory file); any other lane needs one verified run of the profile named after it. The run
  * tree must be pregate.json's tree or a stamp-only predecessor of it, exactly as a gate report's tree must.
  */
-function clearByRuns(file: PregateFile, lane: string, refs: string[], check: RunCheck | undefined, repoRoot: string, flaky?: FlakyInput & { cases: string[] }): ClearDecision {
+function clearByRuns(file: PregateFile, lane: string, refs: string[], check: RunCheck | undefined, repoRoot: string, flaky?: FlakyInput & { cases: string[] }, allowRepoCommands = false, profilesBase?: string): ClearDecision {
   if (!check) return { refused: 'usage', message: `--run needs the base branch's run_profiles; none could be read` };
   const isGate = lane === REMOTE_GATE_LANE;
+  const platformLane = ['macos', 'windows'].includes((file.requires_remote ?? []).find(r => r.lane === lane)?.platform ?? '');
   const names = isGate ? check.gateRuns?.profiles ?? [] : check.profiles[lane] ? [lane] : [];
   if (!names.length) return { refused: 'usage', message: isGate ? `--run clears ${lane} only when the base branch's ${PREGATE_CONFIG_PATH} declares remote_gate_runs` : `--run clears ${lane} only when the base branch's ${PREGATE_CONFIG_PATH} declares a run_profiles entry named ${lane}` };
   if (refs.length !== names.length) return { refused: 'usage', message: `${lane} clears with exactly ${names.length} run(s), one per profile (${names.join(', ')}); got ${refs.length}` };
   const ids = refs.map(ref => parseRunRef(ref, check.repo) ?? ref);
   if (new Set(ids).size !== ids.length) return { refused: 'usage', message: `${lane} needs a different run for each profile; got ${refs.join(', ')}` };
-  // The profiles are the base branch's; a pregate.json recorded against another base names another authority.
-  const base = resolveBaseBranch(repoRoot);
+  // The profiles are one base branch's (the record's own, for gstack-pregate clear); a pregate.json recorded against another base names another authority.
+  const base = profilesBase ?? resolveBaseBranch(repoRoot);
   const recorded = baseBranchOf(file.base);
-  if (recorded && recorded !== base) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=base_mismatch — pregate.json was recorded against origin/${recorded}, but run profiles come from this repository's base origin/${base}; ${lane} stays uncleared`, fix: baseMismatchFix(repoRoot, base, recorded) };
+  if (recorded && recorded !== base) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=base_mismatch — pregate.json was recorded against origin/${recorded}, but run profiles come from origin/${base}; ${lane} stays uncleared`, fix: profilesBase ? `clear without --base, which reads the record's own base origin/${recorded}; or rerun gstack-pregate --base ${base}, then clear again` : baseMismatchFix(repoRoot, base, recorded) };
   const verdicts = new Map<string, ReturnType<typeof verifyRun>>();
   const verdict = (name: string, ref: string) => {
     const key = `${name}\0${ref}`;
-    if (!verdicts.has(key)) verdicts.set(key, verifyRun(check.deps, { repo: check.repo, runRef: ref, profileName: name, profile: check.profiles[name]!, vetoHeads: file.head ? [file.head] : [], now: check.now }));
+    if (!verdicts.has(key)) verdicts.set(key, verifyRun(check.deps, { repo: check.repo, runRef: ref, profileName: name, profile: check.profiles[name]!, vetoHeads: file.head ? [file.head] : [], now: check.now, unchanged: check.unchanged, onlyBaseMoved: check.onlyBaseMoved, gateSkipped: platformLane }));
     return verdicts.get(key)!;
   };
   const missingProfile = names.find(name => !check.profiles[name]);
@@ -435,9 +491,12 @@ function clearByRuns(file: PregateFile, lane: string, refs: string[], check: Run
   if (trees.length > 1) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=tree_mismatch — the runs tested different trees (${trees.map(t => t.slice(0, 12)).join(', ')}); ${lane} stays uncleared` };
   const off = red && evidence.find(e => e.head_sha !== file.head || e.tree !== file.tree);
   if (off) return { refused: 'PREGATE_RECEIPT_INVALID', message: `FLAKY_EXCEPTION: refused reason=head_mismatch — run ${off.run_id} attempt ${off.run_attempt} tested head ${off.head_sha.slice(0, 12)} tree ${off.tree.slice(0, 12)}, not pregate.json's head ${(file.head ?? '').slice(0, 12)} tree ${file.tree.slice(0, 12)}; an exception binds the exact head and tree, never a stamp-only predecessor; ${lane} stays uncleared` };
-  const sub = treeSubstitution(file, trees[0]!, lane, repoRoot);
+  const skippedAll = evidence.find(e => e.gate_skipped);
+  if (skippedAll && !platformLane) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=gate_skipped_not_platform — run ${skippedAll.run_id} ran no tests because its gate skipped every job, and only a macOS or Windows lane clears that way, never ${lane}; ${lane} stays uncleared` };
+  if (skippedAll && (skippedAll.head_sha !== file.head || skippedAll.tree !== file.tree)) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=gate_skipped_head_mismatch — run ${skippedAll.run_id} attempt ${skippedAll.run_attempt} skipped every job of ${skippedAll.profile} at head ${skippedAll.head_sha.slice(0, 12)}, not pregate.json's head ${(file.head ?? '').slice(0, 12)} tree ${file.tree.slice(0, 12)}; a run whose gate skipped every job clears only at the exact head and tree, never a stamp-only predecessor; ${lane} stays uncleared` };
+  const sub = treeSubstitution(file, trees[0]!, lane, repoRoot, allowRepoCommands);
   if ('refused' in sub) return { ...sub, message: `REUSE: refused reason=tree_not_stamp_only — ${sub.message}` };
-  const idle = evidence.filter(e => (e.tests ?? e.files.length) === 0);
+  const idle = evidence.filter(e => !e.gate_skipped && (e.tests ?? e.files.length) === 0);
   if (idle.length) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=no_tests — ${idle.map(e => `run ${e.run_id} (${e.profile})`).join(', ')} records no tests; ${lane} stays uncleared` };
   const required = new Set(file.requires_remote?.find(r => r.lane === lane)?.tests ?? []);
   let skippedCount = 0;
@@ -448,15 +507,17 @@ function clearByRuns(file: PregateFile, lane: string, refs: string[], check: Run
     const skipCommand = check.gateRuns!.skipped;
     if (skipCommand && required.size) {
       const skipped = check.inventory(skipCommand, file.tree, [...required]);
-      if ('error' in skipped) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=skipped_failed — the remote gate's skipped command failed: ${skipped.error}; ${lane} stays uncleared` };
+      const noDeps = 'error' in skipped && /Cannot find (?:package|module) '/.test(skipped.error);
+      if ('error' in skipped) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=skipped_failed — the remote gate's skipped command failed${noDeps ? ' because this checkout has no installed dependencies (install them, for example with bun install, then clear again)' : ''}: ${skipped.error}; ${lane} stays uncleared` };
       const inventory = new Set(listed);
       for (const f of skipped) if (!inventory.has(f) && required.delete(f)) skippedCount++;
       if (!required.size) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=paid_only — the remote gate skips every selected test file (${skippedCount}), so no selected test ran; like the gate's own tests=0 report, that never clears; ${lane} stays uncleared` };
     }
     for (const f of listed) required.add(f);
   }
-  const missing = uncoveredFiles([...required], evidence);
-  if (missing.length) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=${isGate ? 'inventory_uncovered' : 'tests_uncovered'} — ${missing.length} of the ${required.size} test file(s) ${lane} must cover appear in no run's tree.json (${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', …' : ''}); ${lane} stays uncleared` };
+  const missing = skippedAll ? [] : uncoveredFiles([...required], evidence);
+  const imported = missing.length ? importedTestLines(repoRoot, missing, [...required]) : [];
+  if (missing.length) return { refused: 'PREGATE_RECEIPT_INVALID', message: `REUSE: refused reason=${isGate ? 'inventory_uncovered' : 'tests_uncovered'} — ${missing.length} of the ${required.size} test file(s) ${lane} must cover appear in no run's tree.json (${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', …' : ''})${imported.length ? `; ${imported.join('; ')}` : ''}; ${lane} stays uncleared` };
   const granted = red ? flakyDecision(file, lane, check, red, flaky!, repoRoot) : null;
   if (granted && 'refused' in granted) return granted;
   for (const e of evidence) {
@@ -468,7 +529,7 @@ function clearByRuns(file: PregateFile, lane: string, refs: string[], check: Run
   const tests = evidence.reduce((n, e) => n + (e.tests ?? e.files.length), 0);
   const accepted = sub.substitution ? ` accepted-for=${file.tree.slice(0, 12)} stamp-only=${sub.substitution.files.length}` : '';
   const exception = granted?.exception;
-  return { receipt: `${isGate ? 'remote-gate' : 'run'} tree=${trees[0]!.slice(0, 12)} tests=${tests}${skippedCount ? ` skipped=${skippedCount}` : ''}${exception ? ` exception=${exception.grant} cases=${exception.cases.length}` : ''}${accepted} ${runReceiptFields(evidence, check.now)}`, attested: false, substitution: sub.substitution, ...(exception ? { exception } : {}) };
+  return { receipt: `${isGate ? 'remote-gate' : 'run'} tree=${trees[0]!.slice(0, 12)} tests=${tests}${skippedCount ? ` skipped=${skippedCount}` : ''}${skippedAll ? ` gate_skipped=${required.size}` : ''}${exception ? ` exception=${exception.grant} cases=${exception.cases.length}` : ''}${accepted} ${runReceiptFields(evidence, check.now)}`, attested: false, substitution: sub.substitution, ...(exception ? { exception } : {}) };
 }
 
 /** Record the receipt that clears one obligation (a run URL, an evidence-bundle lane label, or a remote gate report, with the stamp-only substitution when one was accepted). */
@@ -482,4 +543,54 @@ export function clearObligation(file: PregateFile, lane: string, receipt: string
   if (exceptions.length) file.exceptions = exceptions; else delete file.exceptions;
   file.verdict = verdictOf(file);
   return file;
+}
+
+/**
+ * A `--only` or `--stage preflight|tests` run keeps the checks it did not run from the record it replaces when that
+ * record has the same head, tree, base commit, policy and registry (GST-2194), so a staged rerun neither drops an earlier
+ * failure nor loses an earlier pass. Only `lanes` records requires-remote obligations, so the earlier obligations and
+ * exceptions come along exactly when its `lanes` result does. Any other record keeps nothing, and verify then refuses
+ * the partial record PREGATE_INCOMPLETE. Returns the PREGATE_MERGED line, or null when nothing was kept.
+ */
+export function mergeSameTreeChecks(prev: PregateFile | null, file: PregateFile): string | null {
+  if (!prev || prev.head !== file.head || prev.tree !== file.tree || prev.base !== file.base || prev.policy !== file.policy || prev.policy_digest !== file.policy_digest || prev.policy_user_path !== file.policy_user_path || prev.registry !== file.registry) return null;
+  const ran = new Set(file.checks.map(c => c.id));
+  const kept = prev.checks.filter(c => !ran.has(c.id) && CHECK_IDS.includes(c.id));
+  if (!kept.length) return null;
+  file.checks = [...file.checks, ...structuredClone(kept)].sort((a, b) => CHECK_IDS.indexOf(a.id) - CHECK_IDS.indexOf(b.id));
+  if (kept.some(c => c.id === 'lanes')) {
+    file.requires_remote = structuredClone(prev.requires_remote ?? []);
+    if (prev.exceptions?.length) file.exceptions = structuredClone(prev.exceptions); else delete file.exceptions;
+  }
+  if (kept.some(c => c.stage === 'preflight')) file.stage1_ms ??= prev.stage1_ms;
+  if (kept.some(c => c.stage === 'tests')) file.stage2_ms ??= prev.stage2_ms;
+  file.verdict = verdictOf(file);
+  return `PREGATE_MERGED: kept ${kept.map(c => `${c.id}=${c.status}`).join(',')} from the record at this tree ${file.tree.slice(0, 12)} and head ${(file.head ?? '').slice(0, 12)} (recorded ${prev.generated_at ?? 'earlier'}; docs/pregate.md#same-tree-checks)`;
+}
+
+/**
+ * A rerun at the same tree keeps the clears its predecessor recorded (GST-1627): `gstack-ship-release accept` reruns the
+ * pregate on the final tree after the lane cleared macos-named-regressions and windows-smoke from CI runs at that tree, and
+ * a fresh record dropped them, so accept never passed. A receipt carries only into an uncleared obligation for the same
+ * lane, platform, workflow, job and gate command whose tests the earlier one covered, at the same head, under the same policy source and base
+ * branch (a base branch that moved between the runs keeps them: the policy label names the base commit, GST-1775), with its
+ * flaky exception when it had one. A receipt accepted through a stamp-only substitution, or one from a run whose gate skipped every job
+ * (gate_skipped=, GBRA-963), carries only while the base commit is
+ * unchanged: the base's stamp rules decided it, and a moved base may have changed them. A record for another head or tree (a same-tree amend gets new clears,
+ * since a receipt and its exception were vetted against the head they name), or a rerun with a failed or unfinished check (a remote gate
+ * that timed out this time), keeps nothing. Returns one PREGATE_CLEAR_KEPT line per lane.
+ */
+export function keepSameTreeClears(prev: PregateFile | null, file: PregateFile): string[] {
+  const source = (label: string | undefined) => (label ?? '').replace(/^(\S+?)@[0-9a-f]{7,40}(?=:|\s|$)/, '$1');
+  if (!prev || prev.head !== file.head || prev.tree !== file.tree || source(prev.policy) !== source(file.policy) || prev.policy_digest !== file.policy_digest || baseBranchOf(prev.base) !== baseBranchOf(file.base)) return [];
+  if (file.checks.some(c => c.status === 'fail' || c.status === 'incomplete' || c.status === 'not_installed')) return [];
+  const kept: string[] = [];
+  for (const r of file.requires_remote ?? []) {
+    if (r.receipt) continue;
+    const old = prev.requires_remote?.find(o => o.receipt && o.lane === r.lane && o.platform === r.platform && o.workflow === r.workflow && o.job === r.job && o.command === r.command && r.tests.every(t => o.tests.includes(t)));
+    if (!old?.receipt || ((old.substitution || / gate_skipped=\d+ /.test(old.receipt)) && (prev.base !== file.base || prev.policy !== file.policy))) continue;
+    clearObligation(file, r.lane, old.receipt, old.cleared_by ?? 'an earlier run at this tree', old.substitution, prev.exceptions?.find(e => e.lane === r.lane));
+    kept.push(`PREGATE_CLEAR_KEPT: ${r.lane} receipt=${old.receipt} (recorded at this tree ${file.tree.slice(0, 12)}; docs/pregate.md#same-tree-clears)`);
+  }
+  return kept;
 }

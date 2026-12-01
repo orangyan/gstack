@@ -24,18 +24,37 @@
 # from dev boxes, containers, and cloud sandboxes.
 #
 # Ownership: VMs are named ubirun-<owner>-<epoch>-<suffix>-t<hours>. <owner> is UBI_OWNER
-# (lowercased, letters and digits only, at most 12 characters, starting with a
-# letter). `up`, `run` and `verify` refuse without it (UBI_OWNER_REQUIRED), so
-# every VM names whoever can be asked about it; read-only commands fall back to a
-# per-machine id kept in $STATE_ROOT/owner-id. Ubicloud names allow 63 characters
-# of [a-z0-9-], so a full name stays under 45.
+# in full (lowercased, letters and digits only, starting with a letter), and an
+# owner longer than 31 characters is refused (UBI_OWNER_TOO_LONG): Ubicloud names
+# allow 63 characters of [a-z0-9-], and the rest of the name takes 32. `up`, `run`
+# and `verify` refuse without it (UBI_OWNER_REQUIRED), so every VM names whoever
+# can be asked about it; read-only commands fall back to a per-machine id kept in
+# $STATE_ROOT/owner-id. Runner copies before GST-2852 cut the owner to its first
+# 12 characters, so two owners sharing that prefix reaped each other's VMs
+# (#3748). A VM named under that cut form of a longer owner still counts as this
+# owner's only when this machine's VM record lists it under the cut form in a
+# row an older copy wrote (five columns; this copy adds a sixth, full).
 #
 # Teardown: `up` records each VM's state (location, create status) before it
 # sends the create request, and `down` destroys and polls until the VM is
 # confirmed gone or provably never existed, waiting out a create that may still
 # be in flight. An interrupted `up` or `run` (EXIT, INT, TERM, QUIT, and HUP
 # until a remote phase is live) runs that `down`; further signals are ignored
-# until it finishes. A create refused
+# until it finishes. A create is sent only after a show of the name answers
+# 404: a name another VM answers to, or a check with no answer, is refused
+# before any request. Teardown is armed only once this call's create request is
+# sent, and disarmed when Ubicloud refuses it (HTTP 4xx, a 409 name collision
+# included), so it never destroys a VM this call did not create. A 5xx or no
+# answer is not a refusal: `up` looks the VM up by name for UBI_CREATE_GRACE
+# seconds, and when that cannot settle it either, it keeps the record and the recovery
+# bundle and exits UBI_CREATE_UNKNOWN. Another caller can take an explicit -n
+# name between the check and the create, so a VM found that way is adopted
+# with teardown off, and teardown is armed only once this call's ssh key opens
+# it (within UBI_SSH_WAIT seconds, default 300); if the key never does, `up`
+# exits UBI_CREATE_UNKNOWN and leaves the VM to its TTL. `down` counts a VM as gone only
+# on a readable answer: a failed or unreadable VM list or show is unknown, so
+# down exits non-zero and keeps the recovery bundle. The API key reaches curl
+# as a header file on a pipe, never in its argv. A create refused
 # for vCPU quota prints the project's usage per owner.
 #
 # The owner-age sweep is off by default (the TTL reap below always runs). With UBI_GC_HOURS set to a positive
@@ -51,6 +70,10 @@
 # counts other owners' expired VMs in its log (cloud deletes stay owner-scoped,
 # GST-573). Every `up` runs it first (UBI_REAP=0 skips it), so a lane killed by
 # a sleeping machine has its leftovers destroyed by its own next `up`.
+# `sweep` is the one command that destroys other owners' VMs, and only on
+# purpose: it lists every owner's VMs whose -t<hours> TTL ended more than ten
+# minutes ago, destroys them only with --apply, spares keep-file entries with
+# a future until, and destroys nothing on a bad keep-file or a failed VM list.
 #
 # Leftover line: `run` and `verify` end with
 #   UBICLOUD: left=<0|1|unknown> owner=<owner> vm=<name> others=<n>
@@ -63,7 +86,15 @@
 # Quota preflight: when the project's vCPU ceiling is known (UBI_QUOTA_VCPUS, or
 # the maximum a refusal printed, cached in $STATE_ROOT/quota-max), `up` adds the
 # size's vCPUs to the project's running VMs and refuses before any create when
-# that exceeds it; UBI_QUOTA_WAIT=<seconds> waits for room instead.
+# that exceeds it; UBI_QUOTA_WAIT=<seconds> waits for room instead. The read and
+# the booking happen under one lock per machine (UBI_QUOTA_LOCK, beside the VM
+# record), and each booking counts until its create is answered, so shards a
+# fan-out starts together on one machine share the room instead of all passing
+# on the same reading. `room [-s SIZE]` prints how many VMs of SIZE fit now, for
+# a fan-out to size each batch. When usage can't be read, a UBI_QUOTA_VCPUS
+# ceiling refuses the create (UBI_QUOTA_UNREADABLE); a cached refusal maximum is
+# the API's own ceiling, so there the API's answer decides. Merge checks and
+# canaries set no UBI_QUOTA_VCPUS, so the eval limit never holds them back.
 #
 # Watchdog: `run`, `verify` and `ssh NAME COMMAND` stream the remote output
 # through a watchdog that logs a heartbeat every UBI_HEARTBEAT seconds (300)
@@ -140,6 +171,7 @@ DEFAULT_LOCATION="${UBI_LOCATION:-eu-central-h1}"
 GC_HOURS="${UBI_GC_HOURS:-0}"
 API_TIMEOUT="${UBI_API_TIMEOUT:-120}"
 CREATE_GRACE="${UBI_CREATE_GRACE:-180}"
+SSH_WAIT="${UBI_SSH_WAIT:-300}"
 DOWN_TIMEOUT="${UBI_DOWN_TIMEOUT:-900}"
 POLL="${UBI_POLL_SECONDS:-5}"
 ALLOWED_STORAGE="${UBI_ALLOWED_STORAGE:-320 640}"
@@ -156,6 +188,8 @@ PREFIX="ubirun"
 if [ -n "${UBI_VM_RECORD:-}" ]; then VM_RECORD="$UBI_VM_RECORD"
 elif [ -d "$HOME/.capy/work" ]; then VM_RECORD="$HOME/.capy/work/ubi-runner/vms.tsv"
 else VM_RECORD="$STATE_ROOT/vms.tsv"; fi
+QUOTA_LOCK="${UBI_QUOTA_LOCK:-$(dirname "$VM_RECORD")/quota.lock}"
+QUOTA_LEDGER="$QUOTA_LOCK.booked"
 if [ -n "${UBI_CHECKPOINT_DIR:-}" ]; then CHECKPOINT_DIR="$UBI_CHECKPOINT_DIR"
 elif [ -d "$HOME/.capy/work" ]; then CHECKPOINT_DIR="$HOME/.capy/work/ubi-runner/checkpoints"
 else CHECKPOINT_DIR="$STATE_ROOT/checkpoints"; fi
@@ -199,9 +233,14 @@ owner_id() {
   raw=$(printf %s "$raw" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
   [ -n "$raw" ] || die "UBI_OWNER must contain letters or digits"
   [[ "$raw" =~ ^[a-z] ]] || raw="u$raw"
-  echo "${raw:0:12}"
+  [ ${#raw} -le 31 ] || die "UBI_OWNER is ${#raw} characters once lowercased to letters and digits ($raw), and a VM name has room for 31; use a shorter owner such as your thread code (UBI_OWNER_TOO_LONG)"
+  echo "$raw"
 }
 OWNER=$(owner_id)
+# Runner copies before GST-2852 cut the owner to 12 characters; vm_rows reads
+# that cut form as this owner only for VMs an older copy recorded under it here.
+LEGACY_OWNER=""
+[ ${#OWNER} -le 12 ] || LEGACY_OWNER=${OWNER:0:12}
 
 # require_owner: up, run and verify create VMs, and a VM must name its owner
 # and carry a TTL. Only creates check UBI_TTL_HOURS, so an old value never
@@ -219,22 +258,26 @@ leftover() {
 }
 
 # api OUT ARGS...: send one Ubicloud CLI command, write the body to OUT, and
-# print the HTTP status (000 when no response arrived).
+# print the HTTP status (000 when no response arrived). With need_body=1 set
+# for the call, a transfer curl could not finish (a timeout or a dropped
+# connection after the status line) also prints 000, because OUT may hold only
+# part of the answer; cli sets it, so a cut VM list never reads as complete.
 api() {
-  local out=$1 code
+  local out=$1 code rc=0
   shift
   code=$(python3 -c 'import json,sys; print(json.dumps({"argv": sys.argv[1:]}))' "$@" \
     | curl -sS -o "$out" -w '%{http_code}' --max-time "$API_TIMEOUT" -X POST \
-        -H "Authorization: Bearer $UBICLOUD_API_KEY" \
+        -H @<(printf 'Authorization: Bearer %s\n' "$UBICLOUD_API_KEY") \
         -H 'Accept: text/plain' -H 'Content-Type: application/json' \
-        -H 'X-Ubi-Version: 1.0.0' --data @- "$API/cli") || true
+        -H 'X-Ubi-Version: 1.0.0' --data @- "$API/cli") || rc=$?
+  [ "$rc" = 0 ] || [ -z "${need_body:-}" ] || code=000
   echo "${code:-000}"
 }
 
 cli() {
   local out code
   out=$(mktemp)
-  code=$(api "$out" "$@")
+  code=$(need_body=1 api "$out" "$@")
   if [ "$code" = 000 ]; then
     rm -f "$out"
     die "request failed: ubi $*"
@@ -260,7 +303,7 @@ load() {
 }
 
 ssh_opts() {
-  echo -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  echo -i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=10 \
     -o ControlMaster=auto -o "ControlPath=$(dirname "$KEY")/ctl" -o ControlPersist=300
 }
@@ -552,6 +595,8 @@ lease_busy() {
 
 # vm_alive NAME: the recorded VM still answers show. One confirmed gone is
 # cleaned up (state dir and scratch record), so its record is never tried again.
+# Returns 2 when the API gives no answer either way: the caller must not start a
+# second VM beside one that may still be running.
 vm_alive() {
   local n=$1 out code
   ( load "$n"; [ "$CREATED" = yes ] && [ -n "$IP" ] ) 2>/dev/null || return 1
@@ -561,7 +606,7 @@ vm_alive() {
   case $code in
     200) return 0 ;;
     404) log "run record for $n: the VM is gone; starting a new one"; cmd_down "$n" >/dev/null 2>&1 || true; return 1 ;;
-    *) return 1 ;;
+    *) log "run record for $n: could not check the VM (HTTP $code)"; return 2 ;;
   esac
 }
 
@@ -603,7 +648,8 @@ find_record() {
     [ -f "$f" ] || continue
     grep -qx "RUN_KEY=$RUN_KEY" "$f" || continue
     n=$(basename "$(dirname "$f")")
-    if vm_alive "$n"; then echo "$n"; return 0; fi
+    vm_alive "$n" && { echo "$n"; return 0; }
+    [ $? -ne 2 ] || return 2
   done
 }
 
@@ -775,12 +821,21 @@ run_tiers() {
 # did not name; expires is the epoch the name's -t<hours> TTL ends at, or "-";
 # created is the name's epoch, or "-".
 vm_rows() {
-  local loc name owner created expires
-  cli vm list -N -f location,name | while read -r loc name; do
+  local loc name owner created expires list
+  list=$(cli vm list -N -f location,name) || return 1
+  if grep -Evq '^[[:blank:]]*([a-z0-9-]+[[:blank:]]+[a-z0-9-]+)?[[:blank:]]*$' <<<"$list"; then
+    log "the VM list answer is unreadable (a line is not 'location name')"
+    return 1
+  fi
+  while read -r loc name; do
     [ -n "$name" ] || continue
     owner=. created="" expires=-
-    if [[ "$name" =~ ^${PREFIX}-([a-z][a-z0-9]{0,11})-([0-9]{10})- ]]; then
+    if [[ "$name" =~ ^${PREFIX}-([a-z][a-z0-9]{0,30})-([0-9]{10})- ]]; then
       owner=${BASH_REMATCH[1]} created=${BASH_REMATCH[2]}
+      if [ -n "$LEGACY_OWNER" ] && [ "$owner" = "$LEGACY_OWNER" ] && [ -f "$VM_RECORD" ] \
+        && awk -F'\t' -v n="$name" -v o="$LEGACY_OWNER" '$1 == n && $3 == o && NF == 5 { f = 1 } END { exit !f }' "$VM_RECORD"; then
+        owner=$OWNER
+      fi
     elif [[ "$name" =~ ^${PREFIX}-([0-9]{10})- ]]; then
       owner=- created=${BASH_REMATCH[1]}
     fi
@@ -788,7 +843,7 @@ vm_rows() {
       expires=$(( 10#$created + 10#${BASH_REMATCH[1]} * 3600 ))
     fi
     echo "$loc $name $owner $expires ${created:--}"
-  done
+  done <<<"$list"
 }
 
 # reap: destroy the caller's own VMs whose TTL ended more than REAP_GRACE
@@ -822,19 +877,116 @@ cmd_reap() {
   [ "$failed" -eq 0 ] || { log "reap: $failed of $n expired VMs could not be destroyed"; return 1; }
 }
 
+# sweep [--apply] [--keep-file PATH]: the cross-owner cleaner for VMs whose own
+# TTL has run out, meant for a scheduled job. It lists every
+# ubirun-<owner>-<epoch>-<suffix>-t<hours> VM, whatever its owner, whose TTL
+# ended more than REAP_GRACE seconds ago, one "UBI_SWEEP: candidate" line each,
+# and destroys nothing. With --apply (UBI_REAP=0 keeps it a dry run) it destroys
+# each through down, printing "destroyed" or "failed", and exits 1 when any
+# destroy failed; a rerun finds only what is still listed. Every run ends with
+# UBI_SWEEP_SUMMARY: candidates=<n> destroyed=<n> failed=<n> kept=<n>. A VM with
+# no TTL, an untagged ubirun-<epoch>-* name and a name outside the prefix are
+# never candidates. A keep-file line "<vm name or prefix> until=<YYYY-MM-DD>
+# reason=<text>" (blank and # lines skipped) keeps a matching VM through the end
+# of that UTC day; a past or missing until keeps nothing. It fails closed: a
+# keep-file it cannot read or with a malformed line (UBI_SWEEP_KEEP_INVALID), or
+# a VM list that fails or comes back cut (UBI_SWEEP_LIST_FAILED), stops it before
+# any destroy.
+cmd_sweep() {
+  local apply=0 keep_file="" keep_set=0 line n=0 i target has_until until reason today now rows loc name owner expires created
+  local kept_by stale candidates=0 destroyed=0 failed=0 kept=0 targets=() untils=() skip_re='^[[:blank:]]*(#.*)?$'
+  local keep_text y mo d dim retry="sweep --apply" name_re="^${PREFIX}-[a-z][a-z0-9]{0,30}-[0-9]{10}-[a-z0-9]+-t[1-9][0-9]{0,2}\$"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --apply) apply=1; shift ;;
+      --keep-file)
+        [ $# -ge 2 ] || die "sweep: --keep-file needs a path"
+        [ "$keep_set" = 0 ] || die "sweep: --keep-file given twice; put every entry in one file; nothing destroyed (UBI_SWEEP_KEEP_INVALID)"
+        keep_file=$2 keep_set=1 retry="sweep --apply --keep-file $(printf %q "$2")"; shift 2 ;;
+      *) die "sweep: unknown option $1 (use --apply, --keep-file PATH)" ;;
+    esac
+  done
+  if [ "$keep_set" = 1 ]; then
+    [ -f "$keep_file" ] && [ -r "$keep_file" ] && keep_text=$(cat -- "$keep_file") \
+      || die "sweep: keep-file '$keep_file' is missing or unreadable; nothing destroyed (UBI_SWEEP_KEEP_INVALID)"
+    while IFS= read -r line || [ -n "$line" ]; do
+      n=$(( n + 1 ))
+      line=${line%$'\r'}
+      [[ "$line" != *$'\r'* ]] \
+        || die "sweep: $keep_file line $n has a carriage return inside it; save it with newline line endings; nothing destroyed (UBI_SWEEP_KEEP_INVALID)"
+      [[ ! "$line" =~ $skip_re ]] || continue
+      [[ "$line" =~ ^[[:blank:]]*([a-z0-9][a-z0-9-]*)([[:blank:]]+until=([^[:blank:]]*))?([[:blank:]]+reason=(.*))?[[:blank:]]*$ ]] \
+        || die "sweep: $keep_file line $n is not '<vm name or prefix> until=<YYYY-MM-DD> reason=<text>'; nothing destroyed (UBI_SWEEP_KEEP_INVALID)"
+      target=${BASH_REMATCH[1]} has_until=${BASH_REMATCH[2]-} until=${BASH_REMATCH[3]-} reason=${BASH_REMATCH[5]-}
+      [[ ! "$reason" =~ (^|[[:blank:]])until= ]] \
+        || die "sweep: $keep_file line $n puts until= after reason=, where it reads as part of the reason; nothing destroyed (UBI_SWEEP_KEEP_INVALID)"
+      [ -z "$has_until" ] || [[ "$until" =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]] \
+        || die "sweep: $keep_file line $n: until=$until is not a date YYYY-MM-DD; nothing destroyed (UBI_SWEEP_KEEP_INVALID)"
+      if [ -n "$has_until" ]; then
+        y=$(( 10#${until:0:4} )) mo=$(( 10#${until:5:2} )) d=$(( 10#${until:8:2} )) dim=31
+        case $mo in
+          4|6|9|11) dim=30 ;;
+          2) dim=28; if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then dim=29; fi ;;
+        esac
+        [ "$d" -le "$dim" ] || die "sweep: $keep_file line $n: until=$until is not a calendar date; nothing destroyed (UBI_SWEEP_KEEP_INVALID)"
+      fi
+      targets+=("$target")
+      untils+=("${until:--}")
+    done <<<"$keep_text"
+  fi
+  if [ "$apply" = 1 ] && [ "$REAP" = 0 ]; then
+    log "sweep: UBI_REAP=0, so --apply runs as a dry run"
+    apply=0
+  fi
+  today=$(date -u +%Y-%m-%d)
+  rows=$(vm_rows) || die "sweep: could not list the project's VMs, or the list came back cut; nothing destroyed (UBI_SWEEP_LIST_FAILED)"
+  now=$(date +%s)
+  while read -r loc name owner expires created; do
+    [ -n "$name" ] && [ "$expires" != - ] && [ "$owner" != - ] && [ "$owner" != . ] && [[ "$name" =~ $name_re ]] || continue
+    [ "$now" -ge $(( expires + REAP_GRACE )) ] || continue
+    kept_by="" stale=""
+    for (( i = 0; i < ${#targets[@]}; i++ )); do
+      [[ "$name" == "${targets[i]}"* ]] || continue
+      if [ "${untils[i]}" != - ] && [[ ! "${untils[i]}" < "$today" ]]; then kept_by=${untils[i]}; break; fi
+      stale=${targets[i]}
+    done
+    if [ -n "$kept_by" ]; then
+      kept=$(( kept + 1 ))
+      echo "UBI_SWEEP: kept $loc/$name owner=$owner until=$kept_by"
+      continue
+    fi
+    [ -z "$stale" ] || log "sweep: keep entry '$stale' matches $name, but its until is missing or past, so it does not keep it"
+    candidates=$(( candidates + 1 ))
+    if [ "$apply" = 0 ]; then
+      echo "UBI_SWEEP: candidate $loc/$name owner=$owner ttl_ended_min=$(( (now - expires) / 60 ))"
+    elif ( cmd_down "$name" -l "$loc" ) </dev/null; then
+      destroyed=$(( destroyed + 1 ))
+      echo "UBI_SWEEP: destroyed $loc/$name owner=$owner"
+    else
+      failed=$(( failed + 1 ))
+      echo "UBI_SWEEP: failed $loc/$name owner=$owner"
+    fi
+  done <<<"$rows"
+  [ "$apply" = 1 ] || log "sweep: dry run, nothing destroyed (add --apply to destroy the candidates)"
+  echo "UBI_SWEEP_SUMMARY: candidates=$candidates destroyed=$destroyed failed=$failed kept=$kept"
+  [ "$failed" -eq 0 ] || { log "sweep: $failed of $candidates expired VMs could not be destroyed; rerun $retry"; return 1; }
+}
+
 cmd_gc() {
-  local hours=${1:-$GC_HOURS} now loc name owner
+  local hours=${1:-$GC_HOURS} now rows loc name owner failed=0
   [[ "$hours" =~ ^[0-9]+$ ]] || die "gc: HOURS must be a whole number (or set UBI_GC_HOURS)"
   if [ "$hours" -eq 0 ]; then log "gc: no sweep (give HOURS > 0 or set UBI_GC_HOURS); nothing listed, nothing destroyed"; return 0; fi
   now=$(date +%s)
-  vm_rows | while read -r loc name owner _; do
+  rows=$(vm_rows) || { log "gc: could not list the project's VMs; nothing destroyed"; return 1; }
+  while read -r loc name owner _; do
     [ "$owner" = "$OWNER" ] || continue
     [[ "$name" =~ -([0-9]{10})- ]] || continue
     if [ $(( (now - BASH_REMATCH[1]) / 3600 )) -ge "$hours" ]; then
       log "destroying stale $loc/$name (owner $OWNER, older than ${hours}h)"
-      cmd_down "$name" -l "$loc" || log "failed to destroy $loc/$name"
+      cmd_down "$name" -l "$loc" || { failed=$(( failed + 1 )); log "failed to destroy $loc/$name"; }
     fi
-  done
+  done <<<"$rows"
+  [ "$failed" -eq 0 ] || { log "gc: $failed stale VMs could not be destroyed"; return 1; }
 }
 
 cmd_list() {
@@ -891,9 +1043,11 @@ write_state() {
 }
 
 # record_vm NAME LOCATION [OWNER]: append to the scratch VM-id file (record-before-create).
+# The sixth column, full, marks a row whose owner was never cut to 12 characters,
+# so vm_rows never reads it as a longer owner's cut form; older copies write five.
 record_vm() {
   mkdir -p "$(dirname "$VM_RECORD")" 2>/dev/null || return 0
-  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "${3:-$OWNER}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" >>"$VM_RECORD"
+  printf '%s\t%s\t%s\t%s\t%s\tfull\n' "$1" "$2" "${3:-$OWNER}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" >>"$VM_RECORD"
 }
 
 # forget_vm NAME: drop the VM from the scratch file once it is confirmed gone.
@@ -1022,7 +1176,7 @@ cmd_recover() {
       *) die "recover: unknown option $1" ;;
     esac
   done
-  [[ "$from" =~ ^[a-z][a-z0-9]{0,11}$ ]] || die "recover: --owner must be an owner tag as the owner command prints it"
+  [[ "$from" =~ ^[a-z][a-z0-9]{0,30}$ ]] || die "recover: --owner must be an owner tag as the owner command prints it"
   [ -n "$dir" ] || die "UBI_RECOVERY_REQUIRED: recover reads bundles from UBI_RECOVERY_DIR (or --dir DIR), and neither is set"
   command -v openssl >/dev/null || die "UBI_RECOVERY_UNAVAILABLE: openssl is required to open recovery bundles"
   mkdir -p "$STATE_ROOT"
@@ -1197,51 +1351,165 @@ new_name() {
 # vcpus SIZE: the vCPU count a Ubicloud size name carries (standard-16 -> 16).
 vcpus() { [[ "$1" =~ -([0-9]+)$ ]] && echo "${BASH_REMATCH[1]}"; }
 
-# quota_preflight LOCATION NAME SIZE: refuse (or wait UBI_QUOTA_WAIT seconds)
-# before the create request when the project's running VMs plus this size
-# exceed the known vCPU ceiling. The ceiling comes from UBI_QUOTA_VCPUS or the
-# maximum the last refusal printed; without either the API's own refusal rules.
+# quota_ceiling: set QUOTA_MAX and QUOTA_SOURCE to the known vCPU ceiling, from
+# UBI_QUOTA_VCPUS or the maximum the last refusal printed; QUOTA_MAX stays empty
+# when neither is known, and the API's own refusal rules then.
 QUOTA_CACHE_MAX_AGE=86400
-quota_preflight() {
-  local location=$1 name=$2 size=$3 need max used remaining step source="UBI_QUOTA_VCPUS" cache="$STATE_ROOT/quota-max"
-  need=$(vcpus "$size") || return 0
-  max=$QUOTA_VCPUS
-  if [ -z "$max" ] && [ -f "$cache" ]; then
+QUOTA_MAX="" QUOTA_SOURCE="" QUOTA_BOOKED=""
+quota_ceiling() {
+  local cache="$STATE_ROOT/quota-max"
+  QUOTA_MAX=$QUOTA_VCPUS QUOTA_SOURCE=UBI_QUOTA_VCPUS
+  if [ -z "$QUOTA_MAX" ] && [ -f "$cache" ]; then
     # A refusal's maximum is remembered for a day: after that (a raised quota,
     # another project's key) the API's own answer decides again.
     if [ $(( $(date +%s) - $(mtime "$cache") )) -lt "$QUOTA_CACHE_MAX_AGE" ]; then
-      max=$(cat "$cache" 2>/dev/null || true); source="the last refusal, cached in $cache"
+      QUOTA_MAX=$(cat "$cache" 2>/dev/null || true) QUOTA_SOURCE="the last refusal, cached in $cache"
     else
       rm -f "$cache"
     fi
   fi
-  [[ "$max" =~ ^[0-9]+$ ]] || return 0
+  [[ "$QUOTA_MAX" =~ ^[0-9]+$ ]] || QUOTA_MAX=""
+}
+
+# quota_lock SECONDS: take this machine's quota lock on fd 9, waiting up to
+# SECONDS. It is flock(2) through python3, which the runner needs anyway and
+# which macOS has where flock(1) is missing; the lock belongs to the open file,
+# so it ends with this process however the process exits. quota_unlock drops it.
+quota_lock() {
+  mkdir -p "$(dirname "$QUOTA_LOCK")" 2>/dev/null && exec 9>>"$QUOTA_LOCK" || return 1
+  python3 -c 'import fcntl, sys, time
+end = time.time() + float(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() >= end:
+            sys.exit(1)
+        time.sleep(0.2)' "$1" 2>/dev/null || { exec 9>&-; return 1; }
+}
+quota_unlock() { exec 9>&-; }
+
+# quota_booked: under the lock, print the vCPUs this machine's creates have
+# booked and not yet had answered. A booking whose process is gone, or older
+# than any create can take (two API timeouts and the create grace), is dropped.
+quota_booked() {
+  local name n pid at now total=0 keep
+  [ -s "$QUOTA_LEDGER" ] || { echo 0; return 0; }
+  now=$(date +%s) keep="$QUOTA_LEDGER.$$"
+  : >"$keep"
+  while read -r name n pid at; do
+    [[ "$n" =~ ^[0-9]+$ && "$pid" =~ ^[0-9]+$ && "$at" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$pid" 2>/dev/null && [ $(( now - at )) -lt $(( 2 * API_TIMEOUT + CREATE_GRACE + 60 )) ] || continue
+    echo "$name $n $pid $at" >>"$keep"
+    total=$(( total + n ))
+  done <"$QUOTA_LEDGER"
+  mv "$keep" "$QUOTA_LEDGER"
+  echo "$total"
+}
+
+# quota_release: drop this call's booking once its create is answered (the VM
+# is then in the project's list, or was never made). A booking the lock can't
+# reach here still ends with its process or its age.
+quota_release() {
+  [ -n "$QUOTA_BOOKED" ] || return 0
+  if quota_lock 30; then
+    awk -v n="$QUOTA_BOOKED" -v p="$$" '!($1 == n && $3 == p)' "$QUOTA_LEDGER" >"$QUOTA_LEDGER.$$" 2>/dev/null \
+      && mv "$QUOTA_LEDGER.$$" "$QUOTA_LEDGER" || rm -f "$QUOTA_LEDGER.$$"
+    quota_unlock
+  fi
+  QUOTA_BOOKED=""
+}
+
+# quota_preflight LOCATION NAME SIZE: under this machine's quota lock, read the
+# project's usage and this machine's open bookings, and book SIZE's vCPUs when
+# they fit the known ceiling; otherwise refuse (or wait UBI_QUOTA_WAIT seconds)
+# before the create request. Shards started together on one machine therefore
+# see each other's bookings instead of all passing on the same reading. When
+# usage can't be read, a UBI_QUOTA_VCPUS ceiling refuses (it is ours, and the API
+# would let the create through); a cached refusal maximum is the API's own, so
+# there the API's answer decides.
+quota_preflight() {
+  local location=$1 name=$2 size=$3 need used held remaining step why booked_note
+  need=$(vcpus "$size") || return 0
+  quota_ceiling
+  [ -n "$QUOTA_MAX" ] || return 0
   # The budget counts seconds spent waiting for room, not the usage calls
   # between them: a slow first usage read must not shave the printed budget.
   remaining=$QUOTA_WAIT
   while :; do
-    if ! used=$(cmd_usage 2>/dev/null | awk '$1=="total" {print $3}') || ! [[ "$used" =~ ^[0-9]+$ ]]; then
-      if [ "$remaining" -le 0 ]; then
-        log "quota preflight: could not read the project's vCPU usage; the API's own answer decides"
+    why="" held=0
+    if ! quota_lock 300; then
+      why="could not take this machine's quota lock ($QUOTA_LOCK) within 300s"
+    elif ! used=$(cmd_usage 2>/dev/null | awk '$1=="total" {print $3}') || ! [[ "$used" =~ ^[0-9]+$ ]]; then
+      why="could not read the project's vCPU usage"
+    else
+      held=$(quota_booked)
+      if [ $(( used + held + need )) -le "$QUOTA_MAX" ]; then
+        echo "$name $need $$ $(date +%s)" >>"$QUOTA_LEDGER"
+        QUOTA_BOOKED=$name
+        quota_unlock
         return 0
       fi
-      log "quota: could not read the project's vCPU usage; retrying, up to ${remaining}s more"
-      step=$(( remaining < 30 ? remaining : 30 ))
-      sleep "$step"
-      remaining=$(( remaining - step ))
-      continue
     fi
-    [ $(( used + need )) -gt "$max" ] || return 0
+    quota_unlock
+    booked_note=""
+    [ "$held" -eq 0 ] || booked_note=", with $held more booked by creates in flight on this machine"
     if [ "$remaining" -le 0 ]; then
-      log "quota preflight refused $location/$name ($size): it needs $need vCPUs and the project's VMs already use $used of $max (ceiling from $source; other usage such as managed runners counts on top)"
+      if [ -n "$why" ]; then
+        if [ "$QUOTA_SOURCE" != UBI_QUOTA_VCPUS ]; then
+          log "quota preflight: $why; the API's own answer decides"
+          return 0
+        fi
+        die "create refused before any request: $why, so the UBI_QUOTA_VCPUS=$QUOTA_MAX ceiling can't be checked and nothing was launched (UBI_QUOTA_UNREADABLE); rerun once the API answers, or set UBI_QUOTA_WAIT=<seconds> to retry for that long"
+      fi
+      log "quota preflight refused $location/$name ($size): it needs $need vCPUs and the project's VMs already use $used of $QUOTA_MAX$booked_note (ceiling from $QUOTA_SOURCE; other usage such as managed runners counts on top)"
       cmd_usage >&2 || true
       die "create refused before any request: vCPU quota exhausted (quota full); wait for running VMs to finish (UBI_QUOTA_WAIT=<seconds> waits here), run $0 reap, use a smaller size, or set UBI_QUOTA_VCPUS to the project's real ceiling"
     fi
-    log "quota: $used of $max vCPUs in use and $need needed; waiting up to ${remaining}s more for room"
+    if [ -n "$why" ]; then
+      log "quota: $why; retrying, up to ${remaining}s more"
+    else
+      log "quota: $used of $QUOTA_MAX vCPUs in use$booked_note and $need needed; waiting up to ${remaining}s more for room"
+    fi
     step=$(( remaining < 30 ? remaining : 30 ))
     sleep "$step"
     remaining=$(( remaining - step ))
   done
+}
+
+# room [-s SIZE]: how many more VMs of SIZE fit under the known ceiling now, from
+# one usage read plus this machine's open bookings, so a fan-out can size each
+# batch to the room left. It books nothing; each up still books its own VM.
+cmd_room() {
+  local size=$DEFAULT_SIZE need used held=0 why="" room
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -s|--size) size=$2; shift 2 ;;
+      *) die "room: unknown option $1" ;;
+    esac
+  done
+  need=$(vcpus "$size") || die "room: cannot tell how many vCPUs size $size has"
+  quota_ceiling
+  if [ -z "$QUOTA_MAX" ]; then
+    echo "UBICLOUD_ROOM: room=unknown size=$size reason=no-ceiling (set UBI_QUOTA_VCPUS)"
+    return 1
+  fi
+  if ! quota_lock 300; then
+    why=lock-busy
+  elif ! used=$(cmd_usage 2>/dev/null | awk '$1=="total" {print $3}') || ! [[ "$used" =~ ^[0-9]+$ ]]; then
+    why=usage-unreadable
+  else
+    held=$(quota_booked)
+  fi
+  quota_unlock
+  if [ -n "$why" ]; then
+    echo "UBICLOUD_ROOM: room=unknown size=$size reason=$why max=$QUOTA_MAX"
+    return 1
+  fi
+  room=$(( (QUOTA_MAX - used - held) / need ))
+  [ "$room" -gt 0 ] || room=0
+  echo "UBICLOUD_ROOM: room=$room size=$size used=$used booked=$held max=$QUOTA_MAX"
 }
 
 valid_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
@@ -1285,6 +1553,16 @@ cmd_up() {
   fi
   quota_preflight "$location" "$name" "$size"
 
+  local pre probe
+  probe=$(mktemp)
+  pre=$(api "$probe" vm "$location/$name" show)
+  rm -f "$probe"
+  case $pre in
+    404) ;;
+    200) die "create refused: $location/$name already exists; nothing was created, and that VM is not this call's to adopt or destroy" ;;
+    *) die "create refused: could not check that $location/$name is free (HTTP $pre); nothing was created, rerun once the API answers" ;;
+  esac
+
   local dir create_at
   dir=$(state_dir "$name")
   mkdir -p "$dir"
@@ -1296,25 +1574,67 @@ cmd_up() {
   [ -z "$storage" ] || args+=(-S "$storage")
   args+=("$(cat "$dir/key.pub")")
   create_at=$(date +%s)
+  log "creating $location/$name ($size)"
+  # Signals are held from before the create request until its answer is
+  # recorded. Teardown is armed (UP_NAME) only once the request is on its way
+  # and disarmed when Ubicloud refuses it (HTTP 4xx): a refused create made
+  # nothing, and a VM that answers to the name (a 409) is not this call's.
+  local interrupted="" created code err refusal need used max
+  trap 'interrupted=1' INT TERM HUP QUIT
   write_state "$name" "$location" "$size" "" unknown "$create_at"
   bundle_save "$name"
   record_vm "$name" "$location"
   UP_NAME=$name
-  log "creating $location/$name ($size)"
-  # Hold signals until the create answer is recorded, so teardown knows
-  # whether the VM exists instead of waiting out UBI_CREATE_GRACE.
-  local interrupted="" created=yes refusal need used max
-  trap 'interrupted=1' INT TERM HUP QUIT
-  cli "${args[@]}" >/dev/null 2>"$dir/create.err" || created=no
-  write_state "$name" "$location" "$size" "" "$created" "$create_at"
-  [ "$created" = no ] || bundle_save "$name"
+  code=$(api "$dir/create.err" "${args[@]}")
+  case $code in
+    200) created=yes ;;
+    4[0-9][0-9]) created=no ;;
+    *) created=unknown UP_NAME="" ;;
+  esac
+  if [ "$created" = no ]; then
+    UP_NAME=""
+    err=$(cat "$dir/create.err")
+    rm -rf "$dir"
+    forget_vm "$name"
+    [ -z "$RECOVERY_DIR" ] || rm -f "$RECOVERY_DIR/$OWNER/$name.bundle"
+  else
+    write_state "$name" "$location" "$size" "" "$created" "$create_at"
+    [ "$created" = unknown ] || bundle_save "$name"
+  fi
+  [ "$created" = unknown ] || quota_release
   trap 'exit 130' INT TERM HUP QUIT
   [ -z "$interrupted" ] || exit 130
+  if [ "$created" = unknown ]; then
+    # A 5xx or no answer (000) is not a refusal: the VM may exist. Look it up
+    # by name until it shows or UBI_CREATE_GRACE has passed. Another caller can
+    # take the name between the check and the create (a lost 409), so teardown
+    # stays off until this call's key opens the VM.
+    log "create of $location/$name answered HTTP $code; looking it up by name before deciding"
+    local seen_code
+    while :; do
+      seen_code=$(api "$dir/lookup.out" vm "$location/$name" show)
+      [ "$seen_code" != 200 ] || break
+      [ $(( $(date +%s) - create_at )) -lt "$CREATE_GRACE" ] || break
+      sleep "$POLL"
+    done
+    rm -f "$dir/lookup.out"
+    case $seen_code in
+      200) created=yes ;;
+      404) created=no ;;
+    esac
+    quota_release
+    write_state "$name" "$location" "$size" "" "$created" "$create_at"
+    case $created in
+      yes) bundle_save "$name"; log "create of $location/$name went through; teardown waits until this call's key opens it" ;;
+      no) cat "$dir/create.err" >&2; rm -rf "$dir"; forget_vm "$name"; [ -z "$RECOVERY_DIR" ] || rm -f "$RECOVERY_DIR/$OWNER/$name.bundle"; die "create failed (HTTP $code): $location/$name was still absent ${CREATE_GRACE}s after the request" ;;
+      unknown) die "UBI_CREATE_UNKNOWN: could not tell whether $location/$name exists (create answered HTTP $code, its lookup HTTP $seen_code); its record and recovery bundle stay, nothing destroys it, and this owner's reap destroys it once its -t<hours> TTL ends; check with: $0 list" ;;
+    esac
+  fi
   if [ "$created" = no ]; then
-    refusal=$(sed -n 's/.*Requested vCPU count: \([0-9]*\), currently used vCPU count: \([0-9]*\), maximum allowed vCPU count: \([0-9]*\).*/\1 \2 \3/p' "$dir/create.err")
+    refusal=$(sed -n 's/.*Requested vCPU count: \([0-9]*\), currently used vCPU count: \([0-9]*\), maximum allowed vCPU count: \([0-9]*\).*/\1 \2 \3/p' <<<"$err")
     if [ -z "$refusal" ]; then
-      cat "$dir/create.err" >&2
-      die "create failed"
+      printf '%s\n' "$err" >&2
+      die "create failed (HTTP $code); nothing was created"
     fi
     read -r need used max <<<"$refusal"
     echo "$max" >"$STATE_ROOT/quota-max"
@@ -1337,12 +1657,18 @@ cmd_up() {
   bundle_save "$name"
 
   load "$name"
-  deadline=$(( $(date +%s) + 300 ))
+  deadline=$(( $(date +%s) + SSH_WAIT ))
+  local proof=()
+  [ -n "$UP_NAME" ] || proof=(-F /dev/null)
   # shellcheck disable=SC2046
-  until ssh $(ssh_opts) "ubi@$IP" true 2>/dev/null; do
-    [ "$(date +%s)" -lt "$deadline" ] || die "SSH did not come up on $IP"
+  until ssh ${proof[@]+"${proof[@]}"} $(ssh_opts) "ubi@$IP" true 2>/dev/null; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      [ -z "$UP_NAME" ] || die "SSH did not come up on $IP"
+      die "UBI_CREATE_UNKNOWN: $location/$name answers its name after a create that answered HTTP $code, but this call's key did not open it in ${SSH_WAIT}s, so it may be another caller's; nothing destroys it, its record and recovery bundle stay, and this owner's reap destroys it once its -t<hours> TTL ends; check with: $0 list"
+    fi
     sleep "$POLL"
   done
+  [ -n "$UP_NAME" ] || { UP_NAME=$name; log "this call's key opened $name; teardown armed"; }
   remote "$name" 'cloud-init status --wait >/dev/null 2>&1 || true'
   if [ -n "$sink" ]; then
     sink_start "$name" "$sink" ${sink_paths[@]+"${sink_paths[@]}"}
@@ -1372,7 +1698,11 @@ cmd_down() {
   local CREATED=none CREATE_AT=0 CREATE_PID="" IP="" LOCATION="" KEY=""
   if [ -f "$dir/env" ]; then
     load "$name"
-    loc=$LOCATION
+    if [ -n "$loc" ] && [ -n "$LOCATION" ] && [ "$loc" != "$LOCATION" ]; then
+      log "down: $name is recorded in $LOCATION, not $loc; nothing destroyed and its local state kept"
+      return 1
+    fi
+    loc=${LOCATION:-$loc}
     [ ! -f "$dir/sink" ] || [ -z "$IP" ] || sink_flush "$name"
     if [ -S "$dir/ctl" ] && [ -n "$IP" ]; then
       # shellcheck disable=SC2046
@@ -1380,14 +1710,20 @@ cmd_down() {
     fi
   fi
 
-  local deadline=$(( $(date +%s) + DOWN_TIMEOUT )) seen=0 asked=0 out code now
+  local deadline=$(( $(date +%s) + DOWN_TIMEOUT )) seen=0 asked=0 out code now rows unlisted=0
   out=$(mktemp)
   while :; do
     now=$(date +%s)
     if [ -z "$loc" ]; then
-      loc=$(vm_rows 2>/dev/null | awk -v n="$name" '$2==n {print $1}') || loc=""
-      code=404
-      [ -z "$loc" ] || code=$(api "$out" vm "$loc/$name" show)
+      if rows=$(vm_rows 2>/dev/null); then
+        loc=$(awk -v n="$name" '$2==n {print $1}' <<<"$rows")
+        code=404
+        [ -z "$loc" ] || code=$(api "$out" vm "$loc/$name" show)
+      else
+        code=unlisted
+        [ "$unlisted" = 1 ] || log "could not read the project's VM list; $name is not counted as gone"
+        unlisted=1
+      fi
     else
       code=$(api "$out" vm "$loc/$name" show)
     fi
@@ -1474,7 +1810,11 @@ cmd_pack() {
     trap "rm -rf $(printf %q "$tmp")" EXIT
     # No template hooks from a global init.templateDir, and no auto-gc under the tar.
     git -c gc.auto=0 init -q --bare --template= "$tmp/.git"
-    git -C "$tmp/.git" -c gc.auto=0 fetch -q --no-tags --update-shallow "$src" '+refs/*:refs/*' \
+    # Fetch the object ids one for-each-ref read, not upload-pack's own ref list: a ref that git running beside pack is
+    # deleting is advertised with a null id that no fetch can want, while for-each-ref skips it as broken.
+    git -C "$src" for-each-ref --format='+%(objectname):%(refname)' refs/ \
+      | git -C "$tmp/.git" -c gc.auto=0 fetch -q --no-tags --update-shallow --stdin \
+          --upload-pack='git -c uploadpack.allowAnySHA1InWant=true upload-pack' "$src" \
       || die "pack: could not snapshot the refs of $src"
     if [ -z "$branch" ]; then
       branch="detached-${head:0:12}"
@@ -1541,12 +1881,14 @@ cmd_sync() {
 # Relative remote paths start at /home/ubi. A glob that matches nothing (for
 # example an optional flake ledger) is reported and skipped, not a failure.
 cmd_pull() {
-  local name=$1 from=$2 to=$3 dir
+  local name=$1 from=$2 to=$3 dir rc=0
   dir=$(printf %q "$(dirname "$from")")
-  if ! remote "$name" "cd $dir 2>/dev/null && ls -d -- $(basename "$from") >/dev/null 2>&1"; then
-    log "pull: nothing matches $from"
-    return 0
-  fi
+  remote "$name" "cd $dir 2>/dev/null || exit 3; ls -d -- $(basename "$from") >/dev/null 2>&1 || exit 3" || rc=$?
+  case $rc in
+    0) ;;
+    3) log "pull: nothing matches $from"; return 0 ;;
+    *) log "pull failed: could not check $from on $name (exit $rc)"; return 1 ;;
+  esac
   mkdir -p "$to"
   remote "$name" "cd $dir && tar -czf - $(basename "$from")" | tar -xzf - -C "$to"
 }
@@ -1602,19 +1944,23 @@ PULL_ROOT=""
 run_teardown() {
   local rc=$1 rows left others
   trap "" INT TERM HUP QUIT
-  cmd_down "$RUN_VM" || log "WARNING: failed to destroy $RUN_VM; run: $0 down $RUN_VM"
+  [ -z "$UP_NAME" ] || cmd_down "$RUN_VM" || log "WARNING: failed to destroy $RUN_VM; run: $0 down $RUN_VM"
   if rows=$(vm_rows 2>/dev/null); then
     left=$(awk -v n="$RUN_VM" '$2==n' <<<"$rows" | grep -c . || true)
     others=$(awk -v n="$RUN_VM" -v o="$OWNER" '$3==o && $2!=n' <<<"$rows" | grep -c . || true)
   else
     left=unknown others=unknown
   fi
+  if [ -z "$UP_NAME" ]; then
+    left=0
+    [ ! -f "$(state_dir "$RUN_VM")/env" ] || left=unknown
+  fi
   leftover "left=$left owner=$OWNER vm=$RUN_VM others=$others"
   if [ "$left" = 0 ]; then
     [[ "$SINK_FLUSH_FAILED" != *" $RUN_VM "* ]] || [ "$rc" -ne 0 ] || exit 1
     return 0
   fi
-  log "VM cleanup not confirmed for $RUN_VM (left=$left); destroy it with: $0 down $RUN_VM"
+  [ -z "$UP_NAME" ] || log "VM cleanup not confirmed for $RUN_VM (left=$left); destroy it with: $0 down $RUN_VM"
   [ "$rc" -ne 0 ] || exit 1
 }
 
@@ -1691,10 +2037,10 @@ cmd_run() {
 
   local attach=""
   if [ -n "$FORCE_ATTACH" ]; then
-    vm_alive "$FORCE_ATTACH" || die "attach: $FORCE_ATTACH no longer exists; rerun the original command to start fresh"
+    vm_alive "$FORCE_ATTACH" || { [ $? -ne 2 ] || die "UBI_ATTACH_UNKNOWN: could not check whether $FORCE_ATTACH still exists; nothing created, rerun"; die "attach: $FORCE_ATTACH no longer exists; rerun the original command to start fresh"; }
     attach=$FORCE_ATTACH
   else
-    attach=$(find_record)
+    attach=$(find_record) || die "UBI_ATTACH_UNKNOWN: a run record for this key names a VM the Ubicloud API could not check; nothing created (a new VM would leave that one billing), rerun"
   fi
   if [ "$probe" = 1 ]; then
     if [ -z "$attach" ]; then echo "UBI_ATTACH_INFO: none key=${RUN_KEY:0:12}"
@@ -1750,6 +2096,7 @@ cmd_run() {
   trap 'exit 130' INT TERM QUIT
   trap on_hup HUP
   if [ -n "$attach" ]; then
+    UP_NAME=$name
     load "$name"
     log "reattached to $name created_at=$CREATE_AT key=${RUN_KEY:0:12}"
     if [ -n "$sink" ]; then
@@ -1821,7 +2168,7 @@ cmd_run() {
       [ "$rc" -ne 0 ] || rc=1
       continue
     fi
-    cmd_pull "$name" "${p%%:*}" "${p#*:}" || log "pull failed: $p"
+    cmd_pull "$name" "${p%%:*}" "${p#*:}" || { log "pull failed: $p"; [ "$rc" -ne 0 ] || rc=1; }
   done
   [ ${#TIER_NAMES[@]} -eq 0 ] || verify_line
   return "$rc"
@@ -1987,11 +2334,21 @@ usage: ubi-runner.sh <command> [args]
   down NAME [-l LOC]     destroy the VM; returns once it is confirmed gone or never existed
   list [--mine]          list all VMs in the project, or only this owner's
   usage                  VMs and vCPUs per owner across the project
+  room [-s SIZE]         how many more VMs of SIZE fit under the quota ceiling now
+                         (UBICLOUD_ROOM: room=<n> ...; exit 1 with room=unknown), so
+                         a fan-out can size each batch to the room left
   owner                  print this caller's owner tag ($OWNER)
   records                VMs this machine created and has not confirmed gone ($VM_RECORD)
   gc HOURS               destroy this owner's VMs older than HOURS (never other owners')
   reap                   destroy this owner's VMs whose -t<hours> TTL has ended and its
                          TTL-less ubirun-* VMs older than UBI_LEGACY_HOURS (never other owners')
+  sweep [--apply] [--keep-file PATH]
+                         list the ubirun-* VMs of every owner whose -t<hours> TTL ended over
+                         ten minutes ago (UBI_SWEEP: lines); --apply destroys them through down
+                         (UBI_REAP=0 keeps it a dry run) and exits 1 if any destroy fails.
+                         Ends with UBI_SWEEP_SUMMARY. A keep-file line, <vm name or prefix>
+                         until=<YYYY-MM-DD> reason=<text>, spares matching VMs through that UTC
+                         day; a bad keep-file or a failed VM list destroys nothing
   cli ARGS...            raw Ubicloud CLI passthrough (e.g. cli vm list)
 
 signals: INT and TERM tear the VM down. HUP, once a remote phase is live, detaches
@@ -2008,6 +2365,7 @@ env: UBI_TTL_HOURS (${TTL_HOURS}h in the name, 1-999), UBI_REAP (0: up skips the
      UBI_RUN_TIMEOUT (${RUN_TIMEOUT}s wall clock; 0 unlimited), UBI_HEARTBEAT (${HEARTBEAT}s between heartbeat lines),
      UBI_QUOTA_VCPUS (project vCPU ceiling for the preflight; else the last refusal's maximum),
      UBI_QUOTA_WAIT (${QUOTA_WAIT}s to wait for quota room instead of refusing),
+     UBI_QUOTA_LOCK (this machine's quota lock; its bookings sit beside it in .booked),
      UBI_GC_HOURS (unset/0: no sweep on up), UBI_CREATE_GRACE (${CREATE_GRACE}s),
      UBI_DOWN_TIMEOUT (${DOWN_TIMEOUT}s), UBI_API_TIMEOUT (${API_TIMEOUT}s), UBI_VM_RECORD (scratch VM-id file),
      UBI_ALLOWED_STORAGE (the -S sizes Ubicloud accepts; default "320 640"),
@@ -2042,10 +2400,12 @@ case $cmd in
   recover) cmd_recover "$@" ;;
   list) cmd_list "$@" ;;
   usage) cmd_usage ;;
+  room) cmd_room "$@" ;;
   owner) echo "$OWNER" ;;
   records) cmd_records ;;
   gc) cmd_gc "$@" ;;
   reap) cmd_reap ;;
+  sweep) cmd_sweep "$@" ;;
   cli) cli "$@" ;;
   help|-h|--help) usage ;;
   *) usage >&2; exit 2 ;;

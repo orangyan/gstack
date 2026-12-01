@@ -6,7 +6,7 @@ Set CYCLES to 0 on first entry only, with PASS set to 1,
 `REVIEW_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)` saved and the `ship: review_scope`
 policy line (Step 3) kept. Every entry saves `PASS_HEAD=$(git rev-parse HEAD)`; from pass 2 on,
 `RANGE_BASE` is the previous pass's PASS_HEAD. Every entry also runs
-`mkdir -p .gstack/tmp && rm -f .gstack/tmp/targeted.json && _EX=$(git rev-parse --git-path info/exclude) && mkdir -p "$(dirname "$_EX")" && { grep -qxF '/.gstack/tmp/' "$_EX" 2>/dev/null || printf '\n/.gstack/tmp/\n' >> "$_EX"; }`
+`mkdir -p .gstack/tmp && { rm .gstack/tmp/targeted.json 2>/dev/null || true; rm .gstack/tmp/outside-voice.json 2>/dev/null || true; } && _EX=$(git rev-parse --git-path info/exclude) && mkdir -p "$(dirname "$_EX")" && { grep -qxF '/.gstack/tmp/' "$_EX" 2>/dev/null || printf '\n/.gstack/tmp/\n' >> "$_EX"; }`
 (a pass without the targeted reader leaves no record, and the record never reads as an uncommitted edit). Keep existing approvals; changed
 finding scope needs a new decision. Order: checklist/design, specialists (9.1),
 Red Team (9.2), QA (9.2.1), dedup (9.3), scope, fixes and logging (9.4).
@@ -17,11 +17,12 @@ Finish the complete review and QA before applying any fix in Step 9.4.
 
 **Review plan.** Pass 1 runs `~/.claude/skills/gstack/bin/gstack-review-plan
 --base <base>`, plus `--depth-floor <d>` on every plan run when the /ship prompt
-gave `--depth-floor <d>` (it only raises); add `--declare-risk <classes>` when the diff touches a risk
+gave `--depth-floor <d>` (it only raises), and Step 1's `PR_REVIEW_FLAGS:` on every plan run (the PR's
+earlier rounds; past two, a head whose code changed gets one read-only full review (`READ_ONLY:`, no fix round), and `PR_ROUND_CAP`
+stops for the lane, never the owner). There are no round or fix-check grants (GST-3562 part 4); follow the plan's `NEXT:`. Add `--declare-risk <classes>` when the diff touches a risk
 class the plan's `REVIEW_DEPTH:` misses (spend it reserves or binds: `money`), and give Step 16's
 receipt write the same flag; a repeat uses the plan run that picked it.
-A `scoped` repeat is a full pass on the range: its `fix-check` is decision 3.5's
-reviewer and prompt with `git diff $RANGE_BASE` as the hunks, inside this pass.
+Round 2 is always a `full` pass on the range, never a scoped one: every reader it plans is in the pass's manifest.
 Save its `REVIEW_PLAN:` line and fingerprint, `REVIEW_DEPTH:` (depth,
 `runtime_lines`, `rules`) and `GATE_SCAN:`. Dispatch exactly its `DISPATCH:` lines
 (specialists, Red Team, Step 11's voices), each at its `effort=` on the same model
@@ -44,6 +45,9 @@ Red Team, the Step 11 reviewers) carries a literal sha you write in:
 `DIFF_BASE=<diff-base>`, the merge base on pass 1 and `RANGE_BASE` from pass 2 on.
 A reviewer never sees your shell's `RANGE_BASE`; a variable left in a prompt
 re-reads the whole branch. An outside backend receives the range `RANGE_BASE..HEAD`.
+A merge of `<base>` since `RANGE_BASE` would put everything it brought in that range, so the
+core read and every brief then use the merge base (the dispatcher prints `RANGE_BASE_MOVED:`);
+`--range-base` and the log row keep `RANGE_BASE`.
 Under `review_scope all` every pass reads the full diff. The gate scan (2.5) and
 the QA probes keep the whole candidate:
 they are tools, not reviewers. `NO FINDINGS` is the expected result for a clean range.
@@ -234,7 +238,7 @@ If Codex is available, run a lightweight design check on the diff:
 
 Prompt: "Review the git diff on this branch. Run 7 litmus checks (YES/NO each): 1. Brand/product unmistakable in first screen? 2. One strong visual anchor present? 3. Page understandable by scanning headlines only? 4. Each section has one job? 5. Are cards actually necessary? 6. Does motion improve hierarchy or atmosphere? 7. Would design feel premium with all decorative shadows removed? Flag any hard rejections: 1. Generic SaaS card grid as first impression 2. Beautiful image with weak brand 3. Strong headline with no clear action 4. Busy imagery behind text 5. Sections repeating same mood statement 6. Carousel with no narrative purpose 7. App UI made of stacked cards instead of layout 5 most important design findings only. Reference file:line."
 
-Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for `<prepared-prompt-file>`; never interpolate user text into shell source. Request a severity (Critical, High, Medium or Low) per finding and a final Recommendation: <action> because <specific reason> line, including an explicit no-findings rationale.
+Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for `<prepared-prompt-file>`; never interpolate user text into shell source. Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and `VERDICT: CLEAN` or `VERDICT: FINDINGS` as the last line.
 
 ```bash
 # GSTACK_ACTIVE_HOST names the harness, never the model.
@@ -250,10 +254,9 @@ fi
 
 _REPO_ROOT=$(git rev-parse --show-toplevel) || { echo 'ERROR: not in a git repo' >&2; exit 1; }
 _OUTSIDE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/gstack-outside.XXXXXXXX") || exit 1
-trap 'rm -rf "$_OUTSIDE_TMP"' EXIT
+trap 'rm -r "$_OUTSIDE_TMP"' EXIT
 _OUTSIDE_INPUT="$_OUTSIDE_TMP/prompt"
 cat -- '<prepared-prompt-file>' >"$_OUTSIDE_INPUT" || exit 1
-
 _CODEX_PROBE="$HOME/.claude/skills/gstack/bin/gstack-codex-probe"
 _CODEX_OUT=$("$_CODEX_PROBE" select-model exec) || exit 1
 _CODEX_SEL=$(echo "$_CODEX_OUT" | sed -n 's/^CODEX_SEL: //p')
@@ -606,7 +609,7 @@ Never overwrite another run's reports. Batch only independent Reads.
 
 > **STOP.** Before any probe, including plan checks, complete the ordered scope/method Reads in earlier responses. Never batch a probe (capture, guard start, plan check) with a Read.
 
-1. From the installed /ship SKILL.md's directory, Read `../qa/sections/exploratory.md` in full. If the caller directory is prefixed `gstack-ship`, use `../gstack-qa/sections/exploratory.md` instead. Use this host's installation, never the product tree. If missing or unreadable, report a QA setup blocker and its affected probes as blocked; continue other safe probes (independent functional/static checks). Missing/unreadable assets block required QA.
+1. From the installed /ship SKILL.md's directory, Read `../qa/sections/exploratory.md` in full. If the caller directory is prefixed `gstack-ship`, use `../gstack-qa/sections/exploratory.md` instead when that file exists. Use this host's installation, never the product tree. If missing or unreadable, report a QA setup blocker and its affected probes as blocked; continue other safe probes (independent functional/static checks). Missing/unreadable assets block required QA.
 2. Then Read QA's `sections/scope.md` in full; pick surfaces.
 3. Then Read each listed method in full; the entrypoint alone completes nothing.
 
@@ -713,9 +716,9 @@ but missing dispatched output still blocks continuation, even with a QA exceptio
    note, never a pass).
 
 1. **Apply the cap before any edit, then classify.** With the classified output in
-   hand and nothing edited yet: if `CYCLES >= 3`, or under `frozen` `PASS >= 3` with
-   a blocking finding in `scope: fix`, skip items 2–3 (no fix is applied on a capped
-   pass), complete items 3.5–6 with the findings unfixed, and take decision 2 below.
+   hand and nothing edited yet: if `CYCLES >= 3`, or the pass printed `READ_ONLY:` (the
+   read-only final review), or under `frozen` `PASS >= 3` with a blocking finding in
+   `scope: fix`, skip items 2–3 (no fix is applied on a capped pass), complete items 3.5–6 with the findings unfixed, and take decision 2 below.
    Otherwise: Classify only unmatched or reopened findings as AUTO-FIX or ASK when
    the classified output marks them `scope: fix`, per the Fix-First Heuristic in
    checklist.md. Critical findings lean toward ASK; informational lean toward AUTO-FIX.
@@ -746,12 +749,9 @@ but missing dispatched output still blocks continuation, even with a QA exceptio
    copied from the hunk, a test name or a commit message.
 
 3.5. **Defer and note the rest.** Run
-   `~/.claude/skills/gstack/bin/gstack-review-scope defer --findings <classified> --pr <pr-number> --out <deferred.json>`
-   (omit `--pr` before a PR exists). It files one issue per `scope: defer` finding,
-   reusing an open issue that carries the finding's marker, scanning the issue text
-   as the PR body is scanned, and prints `DEFERRED:` lines; `unfiled (<reason>)`
-   keeps the finding deferred when gh cannot file it or the scan refuses the text,
-   and the command still exits 0: the PR body carries the reason.
+   `~/.claude/skills/gstack/bin/gstack-review-scope defer --findings <classified> --out <deferred.json>`.
+   It prints a `DEFERRED:` line per `scope: defer` finding and files no issue: a
+   deferred finding stays on this PR, and you never file one as an issue either.
    Then `gstack-review-scope render --deferred <deferred.json> --findings <classified>`
    prints the `## Deferred findings` and `## Review notes` sections: save them for
    Step 19's PR body. Deferred and noted findings are never edited.
@@ -759,7 +759,7 @@ but missing dispatched output still blocks continuation, even with a QA exceptio
    queued adversarial finding after this pass's items 5–6 were logged, append one
    row under its own skill (a tokenless `review` row would read UNVERIFIED):
    `~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"review-late-defer","via":"ship","timestamp":"TIMESTAMP","status":"issues_found","issues_found":0,"critical":0,"informational":0,"pass":PASS,"review_scope":"SCOPE","findings":FINDINGS_JSON}'`
-   with `findings` holding only the deferred records (`action: "deferred"`, `issue`,
+   with `findings` holding only the deferred records (`action: "deferred"`,
    `locus`, `kind`, `blocking`, `ledger_id` as in item 6) and no `--finish` token. Log it in the
    program that decides the defer, with that moment's full ISO 8601 TIMESTAMP, never at Step 19.
 
@@ -796,7 +796,6 @@ but missing dispatched output still blocks continuation, even with a QA exceptio
   else `issues_found`. N counts unresolved defects now, not original totals; missing
   coverage, deferred and noted findings are not defects. `SCOPE` is the policy
   (`frozen`, `diff-plus-blocking` or `all`); `RANGE_BASE_OR_NULL` is `"<sha>"` from pass 2, else `null`.
-- A `scoped` pass adds `"scope":"scoped"`; it is a full-pass row and counts toward the cap.
 - `REVIEW_START`: this pass's Step 9 token captured before reading the diff;
   never recapture at persistence to certify unreviewed fixes.
 - `COMPLETED`: checklist and dispatched specialists/Red Team finish, and all required probes pass.
@@ -811,7 +810,7 @@ but missing dispatched output still blocks continuation, even with a QA exceptio
 - `findings`: checklist, specialist, exploratory QA and queued Steps 10–11 records with
   `{"fingerprint":"path:line:category","severity":"CRITICAL|INFORMATIONAL","action":"ACTION"}`.
   ACTION: `"auto-fixed"`, `"fixed"` (approved), `"skipped"` (explicit Skip),
-  `"deferred"` (with `issue`, the filed number or `null`) or `"noted"`. Copy
+  `"deferred"` or `"noted"`. Copy
   `locus`, `kind`, `blocking`, `raised_by` and `ledger_id` from the classified output onto every finding.
   Merge revalidated invocation decisions by identity and advisory/defect kind;
   preserve `advisory`, `evidence_paths` and `helper_target`.
@@ -825,15 +824,18 @@ finding makes that PR a draft.
 
 ### Decide whether to repeat Step 9
 
-After persistence, record missing output, CYCLES and fixes in the invocation record.
+After persistence, record missing output, CYCLES and fixes in the invocation record. With a PR open, run
+`gstack-review-scope summary --since "$REVIEW_SINCE" --no-ledger --out .gstack/tmp/review-loop.json && gstack-ship-receipt stub --pr <n> --run <SESSION_ID> --review-loop @.gstack/tmp/review-loop.json`
+so a run that stops still counts its rounds (Step 19's write, same `--run`, replaces it). On `NEXT: stop` with a PR open, also
+run `gstack-ship-receipt stop --pr <n> --run <SESSION_ID> --since "$REVIEW_SINCE"` and report its `NEXT:` line with the stop.
 Decision 1 always applies first. Then, under `frozen`, run `gstack-review-plan --base <base> --pass $PASS --last full`
 with each flag that holds (`--fixed-blocking`, `--fixed-below`, `--blocking-open`,
 `--touched-gate` for a fix to an item 2.5 path, `--critical-found` when this pass
 logged a CRITICAL, `--adversarial-ran` once Step 11's native pass ran, `--reviewed-numbers <fp>`,
-`--depth-floor <d>` when given, `--fix-checks <n>` after a fix-check, `--grant <approval id>` once the owner's grant of one scoped fix-check is
-in `gstack-approvals` naming `review_loop_grant` and the stop head), `--range-base $PASS_HEAD` and `--pass1-depth <pass 1's REVIEW_DEPTH>`;
-its `NEXT:` alone picks the next decision: `stop` 2, `full` 3, `fix-check` 3.5, `done` 4, `platform` 4. `voices` 4: Step 11 runs before the stop.
-`scoped` is 3 too. A full pass 1 always gets a full pass 2.
+`--depth-floor <d>` when given), `--range-base $PASS_HEAD` and `--pass1-depth <pass 1's REVIEW_DEPTH>`;
+its `NEXT:` alone picks the next decision: `stop` 2, `full` 3, `done` 4, `platform` 4. `voices` 4: Step 11 runs before the stop or done.
+Any code change after round 1 gets a full round 2; a fix in the last round gets the read-only final review (`READ_ONLY:`);
+after it the PR ships with its open notes or the lane's Captain rules.
 Other scopes apply decisions 2–4 in order.
 
 1. **Dispatched reviewer output missing:** STOP and name each failed specialist or
@@ -849,13 +851,6 @@ Other scopes apply decisions 2–4 in order.
    past what the request needs (a helper, a guard, a case nothing takes), cut that
    growth before anything else; the repeat reviews the cut as part of the range. Tests must pass or retain approval for the same verified pre-existing
    failures and scope. Keep CYCLES and scoped approvals across this repeat; PASS increments on entry.
-3.5. **One fix-check.** Take a `gstack-review-log --start review-fix-check` token (`--reservation <id>` under a cap); write the
-   fix list, touched hunks (`git diff $PASS_HEAD`), callers of changed symbols and
-   test results to `.gstack/tmp/fix-check-*.txt`; dispatch one full-effort reviewer
-   on `gstack-review-plan --fix-check-prompt --fix-list <f> --hunks <f> --tests <f>
-   --callers <f>`, plus the outside voice only if the plan lists it. Log item 6's
-   row as `"skill":"review-fix-check"` with `--finish <token>`; not a pass. A
-   CRITICAL goes to decision 2; otherwise decision 4.
 4. **No edits in this pass:** Resolve the required-probe gate below. Only after it
    clears may you continue to Step 10. A pass whose only findings were deferred or
    noted applied no edits and continues here: the loop converges below the floor.

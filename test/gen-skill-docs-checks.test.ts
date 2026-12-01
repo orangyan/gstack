@@ -53,6 +53,14 @@ describe('generator artifact and dry-run contract', () => {
           : `${getHostConfig(host).hostSubdir}/skills/gstack-qa/templates/functional-report-template.md`,
         kind: 'asset' as const, host,
       })),
+      ...ALL_HOST_NAMES.filter(host => host !== 'claude' && includesSkill(getHostConfig(host), 'qa')).map(host => ({
+        relativePath: `${getHostConfig(host).hostSubdir}/skills/gstack-qa/references/worst-case-values.md`,
+        kind: 'asset' as const, host,
+      })),
+      ...ALL_HOST_NAMES.filter(host => host !== 'claude' && includesSkill(getHostConfig(host), 'design-shotgun')).map(host => ({
+        relativePath: `${getHostConfig(host).hostSubdir}/skills/gstack-design-shotgun/assets/variant-switcher.js`,
+        kind: 'asset' as const, host,
+      })),
     ].sort((a, b) => a.relativePath.localeCompare(b.relativePath)));
   });
 
@@ -67,7 +75,7 @@ describe('generator artifact and dry-run contract', () => {
     const skills = generated.artifacts.filter(a => a.kind === 'skill' && pointerId.test(fs.readFileSync(path.join(render, a.relativePath), 'utf-8')));
     expect(skills.length).toBeGreaterThan(40 * ALL_HOST_NAMES.length);
     expect(preambles.map(a => `${a.host}:${path.dirname(path.dirname(a.relativePath))}`).sort())
-      .toEqual(skills.map(a => `${a.host}:${path.dirname(a.relativePath)}`).sort());
+      .toEqual([...new Set(skills.map(a => `${a.host}:${path.dirname(a.relativePath)}`))].sort());
     for (const host of ALL_HOST_NAMES) {
       const bodies = new Set(preambles.filter(a => a.host === host).map(a => fs.readFileSync(path.join(render, a.relativePath), 'utf-8')));
       expect(bodies.size, host).toBe(1);

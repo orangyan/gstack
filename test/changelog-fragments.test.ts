@@ -39,6 +39,16 @@ describe('parseFragment', () => {
     expect(parseFragment('a.md', '## [1.2.4.0] - 2026-10-29\n- x\n')).toMatchObject({ code: 'CHANGELOG_FRAGMENT_INVALID' });
     expect(parseFragment('a.md', '## [Unreleased]\n- x\n')).toMatchObject({ code: 'CHANGELOG_FRAGMENT_INVALID' });
   });
+  // Value: protects=R74's crew-readable marker: a fragment's important: field (security, regression, data-loss, blocker) parses beside bump: and the daily
+  // stable check reads it; fails_when=the field is refused, an unknown class passes, or the marker leaks into the CHANGELOG body; why_new=fragments held only
+  // bump:; seam=none; no_claim=that the change is really important (attested in review)
+  test('important: security|regression|data-loss|blocker parses beside bump and stays out of the body; any other class is refused', () => {
+    expect(parseFragment('changelog.d/a.md', '---\nimportant: security\n---\n- x\n')).toEqual({ path: 'changelog.d/a.md', body: '- x', bump: null, important: 'security' });
+    expect(parseFragment('changelog.d/a.md', "---\nbump: minor\nimportant: 'data-loss'\n---\n- x\n")).toEqual({ path: 'changelog.d/a.md', body: '- x', bump: 'minor', important: 'data-loss' });
+    for (const kind of ['regression', 'blocker']) expect(parseFragment('a.md', '---\nimportant: ' + kind + '\n---\n- x\n')).toMatchObject({ important: kind });
+    expect(parseFragment('a.md', '---\nimportant: urgent\n---\n- x\n')).toMatchObject({ code: 'CHANGELOG_FRAGMENT_INVALID', message: expect.stringContaining('important: security|regression|data-loss|blocker') });
+    expect(parseFragment('a.md', '---\nbump: huge\n---\n- x\n')).toMatchObject({ code: 'CHANGELOG_FRAGMENT_INVALID' });
+  });
   test('slug is one flat path segment', () => {
     expect(fragmentSlug('gsta154/changelog-fragments')).toBe('gsta154-changelog-fragments');
     expect(fragmentSlug('../..')).toBe('change');
@@ -57,6 +67,23 @@ describe('effectiveBump and the fold', () => {
     const folded = foldIntoUnreleased(cl, [{ path: 'changelog.d/a.md', body: '- a', bump: null }, { path: 'changelog.d/b.md', body: '- b', bump: null }]);
     const r = reheadChangelog(folded, { from: null, to: '1.2.4.0', date: '2026-10-29' });
     expect(r.text).toBe('# Changelog\n\n## [1.2.4.0] - 2026-10-29\n\n- a\n\n- b\n\n- legacy\n\n## [1.2.3.0] - 2026-10-01\n\n- base\n');
+  });
+  // Value: protects=one copy of each subsection heading per release section, every entry's lines as written;
+  //   fails_when=fragments each bring "### For contributors" and the section carries it twice (#4785); seam=foldIntoUnreleased
+  test('same-named subsection headings merge into one, unheaded entries first, legacy text last, and a heading inside a code fence is prose', () => {
+    const cl = '# Changelog\n\n## [Unreleased]\n\n- legacy\n\n## [1.2.3.0] - 2026-10-01\n\n- base\n';
+    const folded = foldIntoUnreleased(cl, [
+      { path: 'changelog.d/a.md', body: '### For contributors\n\n- a', bump: null },
+      { path: 'changelog.d/b.md', body: '**b lead.**\n\n### Fixed\n- b fix\n\n~~~md\n```\n### not a heading\n~~~', bump: null },
+      { path: 'changelog.d/c.md', body: '- c\n\n### For contributors\n\n- c contrib', bump: null },
+    ]);
+    expect(folded).toBe('# Changelog\n\n## [Unreleased]\n\n**b lead.**\n\n- c\n\n### For contributors\n\n- a\n\n- c contrib\n\n### Fixed\n- b fix\n\n~~~md\n```\n### not a heading\n~~~\n\n- legacy\n\n## [1.2.3.0] - 2026-10-01\n\n- base\n');
+  });
+  test('a fence marker with text after it never closes a fence', () => {
+    const cl = '# Changelog\n\n## [1.2.3.0] - 2026-10-01\n\n- base\n';
+    const body = '### Added\n\n- a\n\n~~~md\n~~~text\n### inside\n~~~';
+    const folded = foldIntoUnreleased(cl, [{ path: 'changelog.d/a.md', body, bump: null }, { path: 'changelog.d/b.md', body: '### inside\n\n- b', bump: null }]);
+    expect(folded).toBe(`# Changelog\n\n## [Unreleased]\n\n${body}\n\n### inside\n\n- b\n\n## [1.2.3.0] - 2026-10-01\n\n- base\n`);
   });
   test('no fragments leaves the text unchanged', () => {
     expect(foldIntoUnreleased('# C\n', [])).toBe('# C\n');
@@ -195,5 +222,35 @@ describe('readFragments: text already released at the base', () => {
     expect(set.fragments.map(f => f.path)).toEqual(['changelog.d/short.md']);
     expect(set.errors.map(e => e.path)).toEqual(['changelog.d/carried.md']);
     expect(set.errors[0]!.message).toContain('already released in CHANGELOG.md');
+  });
+
+  // Value: protects=a carried-back fragment whose heading the fold shared with another is still found released;
+  //   fails_when=the second "### For contributors" fragment of v1.103.2.0 folds again because its heading no longer sits
+  //   right above its body; seam=readFragments with the base CHANGELOG
+  test('a released fragment whose subsection heading merged with another still refuses', () => {
+    const repo = fixture();
+    const dir = path.join(import.meta.dir, 'fixtures', 'release-stamp', 'v1.103.2.0');
+    const frag = (name: string) => parseFragment(`changelog.d/${name}`, fs.readFileSync(path.join(dir, name), 'utf8')) as { path: string; body: string; bump: null };
+    const shared = ['stable-benchmark-record-text-hardening.md', 'stable-release-reads-weekly-benchmark.md'];
+    const folded = reheadChangelog(foldIntoUnreleased(readFile(repo, 'CHANGELOG.md'), shared.map(frag)), { from: null, to: '1.2.4.0', date: '2026-11-24' }).text;
+    expect(folded.match(/^### For contributors$/gm)).toHaveLength(1);
+    fs.writeFileSync(path.join(repo.work, 'CHANGELOG.md'), folded);
+    repo.git('commit', '-qam', 'release 1.2.4.0');
+    repo.git('push', '-q', 'origin', 'HEAD:main');
+    repo.git('fetch', '-q', 'origin');
+    fragmentPr(repo, 'feat-carry', { [shared[1]!]: fs.readFileSync(path.join(dir, shared[1]!), 'utf8') });
+    const set = readFragments(repo.work, 'HEAD', 'changelog.d', 'origin/main', 'CHANGELOG.md');
+    expect(set.errors.map(e => e.path)).toEqual([`changelog.d/${shared[1]}`]);
+  });
+
+  test('a new fragment whose entry was released only under another subsection is not refused', () => {
+    const repo = fixture();
+    fs.writeFileSync(path.join(repo.work, 'CHANGELOG.md'), readFile(repo, 'CHANGELOG.md').replace('- base release\n', '- base release\n\n### Added\n\n- older addition\n\n### Fixed\n\n- **A shared line.**\n'));
+    repo.git('commit', '-qam', 'released subsections');
+    repo.git('push', '-q', 'origin', 'HEAD:main');
+    repo.git('fetch', '-q', 'origin');
+    fragmentPr(repo, 'feat-added', { 'added.md': '### Added\n\n- **A shared line.**\n' });
+    const set = readFragments(repo.work, 'HEAD', 'changelog.d', 'origin/main', 'CHANGELOG.md');
+    expect([set.errors, set.fragments.map(f => f.path)]).toEqual([[], ['changelog.d/added.md']]);
   });
 });

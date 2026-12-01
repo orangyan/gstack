@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { collectFreeTestFiles, createFreeCiPlan, curateWindowsSafe, parseCliOptions, validateFreeCiPlan } from '../scripts/test-free-shards';
+import { collectFreeTestFiles, createFreeCiPlan, createWindowsCiPlan, curateWindowsSafe, parseCliOptions, validateFreeCiPlan } from '../scripts/test-free-shards';
 import { windowsCurationLine } from '../scripts/lib/free-ci-health';
 import { KNOWN_WINDOWS_SAFE, WINDOWS_PROBE_SAFE } from '../scripts/lib/windows-curation';
 
@@ -34,8 +34,8 @@ test('the Windows lane runs nightly and by hand, plans, runs one strict shard pe
   const plan = windows.jobs['windows-plan'];
   expect(plan['runs-on']).toBe('ubuntu-24.04');
   const planStep = plan.steps.find((step: any) => step.id === 'plan');
-  expect(planStep.run).toContain('--windows-only --ci-plan "$RUNNER_TEMP/windows-plan.json" --shards 6');
-  expect(planStep.env.GSTACK_FREE_TEST_DURATIONS).toBe('scripts/free-test-durations-windows.json');
+  expect(planStep.run).toContain('--windows-only --ci-plan "$RUNNER_TEMP/windows-plan.json" --shards 8 --shard-jobs "$jobs" --shard-budget-seconds 720)');
+  expect(planStep.env.GSTACK_FREE_TEST_DURATIONS).toBeUndefined();
   const shard = windows.jobs['windows-free-shard'];
   expect(shard['runs-on']).toBe('windows-latest');
   expect(shard.needs).toEqual(['windows-plan', 'reuse']);
@@ -72,14 +72,50 @@ test.skipIf(!Bun.which('bash'))('windows-plan passes the one sub-shard constant,
     return { status: result.status, args: existsSync(path.join(directory, 'bun-args')) ? readFileSync(path.join(directory, 'bun-args'), 'utf8') : '' };
   };
   try {
-    expect(resolve('')).toEqual({ status: 0, args: expect.stringContaining(`--shards 6 --shard-jobs ${windows.env.WINDOWS_FREE_JOBS}`) });
-    expect(resolve('2')).toEqual({ status: 0, args: expect.stringContaining('--shards 6 --shard-jobs 2') });
+    expect(resolve('')).toEqual({ status: 0, args: expect.stringContaining(`--shards 8 --shard-jobs ${windows.env.WINDOWS_FREE_JOBS}`) });
+    expect(resolve('2')).toEqual({ status: 0, args: expect.stringContaining('--shards 8 --shard-jobs 2') });
     for (const bad of ['0', '5', '2; true', 'x']) {
       const refused = resolve(bad);
       expect(refused.status, bad).not.toBe(0);
       expect(refused.args, bad).toBe('');
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test.skipIf(!Bun.which('bash'))('the windows-plan step packs real Windows seed time, so no shard plans past 80% of its job limit (GST-3440)', () => {
+  const budgetMs = windows.jobs['windows-free-shard']['timeout-minutes'] * 60_000 * 0.8;
+  const planStep = windows.jobs['windows-plan'].steps.find((step: any) => step.id === 'plan');
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'windows plan budget '));
+  const toShell = (p: string) => p.split(path.sep).join('/');
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.GSTACK_FREE_TEST_DURATIONS;
+  try {
+    const result = spawnSync('bash', ['-c', planStep.run], {
+      cwd: root, encoding: 'utf8', timeout: 60_000,
+      env: { ...env, ...windows.env, ...planStep.env, JOBS_OVERRIDE: '', RUNNER_TEMP: toShell(directory),
+        GITHUB_OUTPUT: toShell(path.join(directory, 'output')), GITHUB_STEP_SUMMARY: toShell(path.join(directory, 'summary')) },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const plan = JSON.parse(readFileSync(path.join(directory, 'windows-plan.json'), 'utf8')) as { shards: Array<{ shard: number; files: string[]; predictedMs: number }> };
+    const seed = (file: string) => JSON.parse(readFileSync(path.join(root, file), 'utf8')).durations as Record<string, number>;
+    const windowsMs = seed('scripts/free-test-durations-windows.json');
+    const linuxMs = seed('scripts/free-test-durations.json');
+    const recorded = plan.shards.map(({ shard, files }) => ({ shard, seconds: Math.round(files.reduce((ms, file) => ms + (windowsMs[file] ?? linuxMs[file] ?? 0), 0) / 1000) }));
+    expect(recorded.filter(({ seconds }) => seconds * 1000 > budgetMs)).toEqual([]);
+    expect(plan.shards.filter(({ predictedMs }) => predictedMs > budgetMs).map(({ shard }) => shard)).toEqual([]);
+    expect(planStep.run).toContain(`--shard-budget-seconds ${budgetMs / 1000})`);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 90_000);
+
+test('only a Windows plan takes a shard budget, and a single-shard Windows listing plan never grows (GST-3440)', () => {
+  expect(parseCliOptions(['--windows-only', '--ci-plan', 'p.json', '--shard-budget-seconds', '720']).shardBudgetSeconds).toBe(720);
+  expect(parseCliOptions(['--windows-only', '--ci-plan', 'p.json']).shardBudgetSeconds).toBeUndefined();
+  expect(() => parseCliOptions(['--ci-plan', 'p.json', '--shard-budget-seconds', '720'])).toThrow('--shard-budget-seconds applies only to --windows-only --ci-plan');
+  for (const bad of ['0', 'x', '1.5']) expect(() => parseCliOptions(['--windows-only', '--ci-plan', 'p.json', '--shard-budget-seconds', bad])).toThrow('--shard-budget-seconds needs');
+  const files = ['a.test.ts', 'b.test.ts', 'c.test.ts', 'd.test.ts'];
+  const durations = { 'a.test.ts': 400, 'b.test.ts': 400, 'c.test.ts': 400, 'd.test.ts': 400 };
+  expect(createWindowsCiPlan(files, 1, 800, durations, 'rev').shards.map(shard => shard.predictedMs)).toEqual([800, 800]);
+  expect(() => createWindowsCiPlan(files, 1, 300, durations, 'rev')).toThrow('No Windows plan of 1 to 2 shards keeps every shard within 0.3 s');
 });
 
 test('a Windows CI plan binds the curated file set, so it never verifies as the full Linux suite', () => {
@@ -112,19 +148,20 @@ test('a record_durations dispatch times each Windows-safe file alone and uploads
   expect(job.steps.at(-1).if).toBe("always() && steps.seed.outcome == 'success'");
 });
 
-test('windows-smoke is the PR gate: every pull request and main push, one windows-latest job', () => {
+test('windows-smoke is the PR gate: every pull request and main push, one windows-latest job beside the Trunk observer that always runs, its steps skipped only when docs-scope said docs-only (R81)', () => {
   expect(Object.keys(smoke.on).sort()).toEqual(['pull_request', 'push', 'workflow_dispatch']);
   expect(smoke.on.pull_request).toEqual({ branches: ['main'] });
   expect(smoke.on.push).toEqual({ branches: ['main'] });
   expect(smoke.permissions).toEqual({ contents: 'read' });
-  expect(Object.keys(smoke.jobs)).toEqual(['windows-smoke']);
+  expect(Object.keys(smoke.jobs)).toEqual(['trunk-dynamic-ci', 'docs-scope', 'windows-smoke']);
   const job = smoke.jobs['windows-smoke'];
   expect(job['runs-on']).toBe('windows-latest');
-  expect(job.if).toBeUndefined();
+  expect(job.if).toBe('${{ !cancelled() }}');
+  expect(job.needs).toBe('docs-scope');
   const step = (name: string) => job.steps.find((s: any) => s.name === name);
   expect(step('./setup installs into an isolated HOME').run).toContain('./setup --host claude');
   const start = step('The core skills start').run;
-  expect(start).toContain('for skill in ship review qa-only investigate browse; do');
+  expect(start).toContain('for skill in ship review qa-only browse; do');
   expect(start).toContain("grep -q '^SKILL_START_PROTO: 1'");
   expect(step("/browse on gstack's own browser runs a piped chain flow from an unrelated directory").run).toContain('| "$BROWSE" chain');
   const tests = step('Fastest Windows-safe free tests for install and the core skills');

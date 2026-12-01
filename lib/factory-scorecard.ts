@@ -1,7 +1,7 @@
 /**
  * factory-scorecard — one window of a repository's shipping numbers, read from
  * GitHub through `gh` (bin/gstack-factory-scorecard; /retro Step 7.5;
- * docs/recommended-harness.md#the-factory-scorecard). Every line prints its
+ * crew/docs/recommended-harness.md#the-factory-scorecard). Every line prints its
  * counting rule next to the number, and a line whose input cannot be read says
  * so ("unavailable: <reason>") instead of printing 0.
  *
@@ -26,9 +26,11 @@
  *                        that failed once and passed its one rerun) and flake-ledger-* artifacts
  *                        of <free workflow> runs on <base> (free-suite serial retries); the same
  *                        two sources the daily flaky pass reads; a main push that reused its PR's
- *                        run (no artifacts, `reuse` job green; reuseChecker) is left out
+ *                        run (no shard artifacts, `reuse` job green; reuseChecker) is left out
  *   issues               search/issues created / closed inside the window
  *   releases             releases published inside the window (drafts excluded)
+ *   self-plumbing PRs    only with --plumbing-paths: pulls/<n>/files of each merged PR; the PR
+ *                        counts when every changed path (and a rename's old path) matches a glob
  *
  * Reads are injectable (ScorecardSource) so the tests replay recorded gh
  * responses from a fixture file and never touch the network.
@@ -36,6 +38,9 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { prReviewHistory } from './pr-review-history';
+import { globToRegExp } from './ship-policy';
+import { extractReceipt } from './ship-receipt';
 import {
   GH_CLIENT, createdFilter, downloadRunArtifacts, filesUnder, historyFetcher, listWorkflowRuns, readFlakeLedgerDir, reuseChecker, unavailableReason,
   type GhClient,
@@ -65,6 +70,8 @@ export interface ScorecardOptions {
   passCap: number;
   /** Newest runs whose artifacts are read; the rest count without cost or flake data. */
   maxArtifactRuns: number;
+  /** Globs for the repository's own tooling (--plumbing-paths, parsePlumbingPaths); unset or empty leaves the self-plumbing row "not configured". */
+  plumbingPaths?: string[] | null;
 }
 
 export const DEFAULTS = {
@@ -99,6 +106,8 @@ export interface Scorecard {
   /** Gate runs whose artifacts could not be read; they count without cost or flake data. */
   artifactErrors: number;
   issuesOpened: number | null; issuesClosed: number | null; releases: Array<{ tag: string; publishedAt: string }>;
+  /** null when --plumbing-paths is unset; prs are the merged PRs counted as self-plumbing. */
+  plumbing: { globs: string[]; prs: number[] } | null;
   unavailable: string[];
 }
 export interface ScorecardRow { id: string; metric: string; value: string; benchmark: string; rule: string }
@@ -181,7 +190,7 @@ export function readMergedPrs(source: ScorecardSource, o: ScorecardOptions, w: S
       const author = String(pr.user?.login ?? '');
       const association = String(pr.author_association ?? 'NONE');
       const comments = readComments(source, o.repo, Number(pr.number), { readyMarker: o.readyMarker, passMarker: o.passMarker, mergedAt });
-      const bodyPasses = passCount(String(pr.body ?? ''), o.passMarker);
+      const bodyPasses = receiptRounds(String(pr.body ?? '')) ?? passCount(String(pr.body ?? ''), o.passMarker);
       out.push({ number: Number(pr.number), author, association, title: String(pr.title ?? ''),
         crew: crewLogins ? crewLogins.has(author.toLowerCase()) : CREW_ASSOCIATIONS.has(association),
         createdAt: String(pr.created_at), mergedAt, readyAt: comments.readyAt, commentCostUsd: comments.costUsd,
@@ -191,6 +200,38 @@ export function readMergedPrs(source: ScorecardSource, o: ScorecardOptions, w: S
     if (pulls.length < PAGE || (typeof oldest === 'string' && oldest < w.start)) break;
   }
   return out.sort((a, b) => a.mergedAt.localeCompare(b.mergedAt));
+}
+
+/** --plumbing-paths: comma-separated globs relative to the repository root (blanks and a leading ./ or / dropped, a trailing / means the whole folder); throws when none is left or a glob cannot compile. */
+export function parsePlumbingPaths(text: string): string[] {
+  const globs = text.split(',').map(s => s.trim().replace(/^\.?\/+/, '').replace(/\/$/, '/**')).filter(Boolean);
+  if (globs.length === 0) throw new Error('needs at least one glob, comma-separated');
+  for (const g of globs) try { globToRegExp(g); } catch (e: any) { throw new Error(`${g}: ${e.message}`); }
+  return globs;
+}
+
+/** Merged PRs whose every changed path (and a rename's old path) matches a glob; a PR that lists no files is not counted. */
+export function selfPlumbingPrs(source: ScorecardSource, repo: string, prs: MergedPr[], globs: string[]): number[] {
+  const patterns = globs.map(globToRegExp);
+  return prs.filter(pr => {
+    const files: string[] = [];
+    for (let page = 1; ; page++) {
+      if (page > MAX_PAGES) throw pageCap(`changed files of PR #${pr.number}`);
+      const body = source.getJson(`repos/${repo}/pulls/${pr.number}/files?per_page=${PAGE}&page=${page}`);
+      if (!Array.isArray(body) || body.some(f => typeof f?.filename !== 'string')) throw new Error(`changed files of PR #${pr.number}: unexpected response`);
+      const list = body as Array<{ filename: string; previous_filename?: unknown }>;
+      for (const f of list) files.push(f.filename, ...(typeof f.previous_filename === 'string' ? [f.previous_filename] : []));
+      if (list.length < PAGE) break;
+    }
+    return files.length > 0 && files.every(file => patterns.some(p => p.test(file)));
+  }).map(pr => pr.number);
+}
+
+/** R51 rounds summed across a PR body's receipt and its runs block (GST-2673), null when no receipt records a review run. */
+export function receiptRounds(body: string): number | null {
+  if (!extractReceipt(body).found) return null;
+  const h = prReviewHistory(body);
+  return h.runs + h.stubs > 0 ? h.rounds : null;
 }
 
 /** The largest pass count the marker captures in a text, null when it never matches. */
@@ -358,9 +399,14 @@ export function readReleases(source: ScorecardSource, repo: string, w: ScoreWind
 export function collectScorecard(source: ScorecardSource, o: ScorecardOptions): Scorecard {
   const w = scoreWindow(o);
   const card: Scorecard = { repo: o.repo, base: o.base, windowStart: w.start, windowEnd: w.end,
-    prs: [], gates: [], freeRuns: [], freeRunsSkipped: 0, freeRunsNote: null, artifactRunsRead: 0, passCap: o.passCap, artifactErrors: 0, issuesOpened: null, issuesClosed: null, releases: [], unavailable: [] };
+    prs: [], gates: [], freeRuns: [], freeRunsSkipped: 0, freeRunsNote: null, artifactRunsRead: 0, passCap: o.passCap, artifactErrors: 0, issuesOpened: null, issuesClosed: null, releases: [], plumbing: null, unavailable: [] };
   const guard = (what: string, fn: () => void) => { try { fn(); } catch (e) { card.unavailable.push(`${what}: ${unavailableReason(e)}`); } };
   guard('merged PRs', () => { card.prs = readMergedPrs(source, o, w); });
+  const globs = o.plumbingPaths?.length ? o.plumbingPaths : null;
+  if (globs) {
+    card.plumbing = { globs, prs: [] };
+    guard('self-plumbing PRs', () => { card.plumbing!.prs = selfPlumbingPrs(source, o.repo, card.prs, globs); });
+  }
   guard('gate runs', () => {
     const prCost = new Map(card.prs.filter(p => p.commentCostUsd !== null).map(p => [p.number, p.commentCostUsd!] as const));
     Object.assign(card, readGateRuns(source, o, w, prCost));
@@ -394,7 +440,7 @@ export function fmtHours(h: number | null): string {
 const pct = (num: number, den: number) => (den === 0 ? 'n/a' : `${Math.round((num / den) * 100)}%`);
 const usd = (n: number) => `$${n.toFixed(2)}`;
 
-/** What one of the best software factories would show on each line; the honest comparison lives in docs/recommended-harness.md. */
+/** What one of the best software factories would show on each line; the honest comparison lives in crew/docs/recommended-harness.md. */
 export const BENCHMARKS: Record<string, string> = {
   merged: 'several merges a day, every day; outside contributions land in the same week',
   lead_time: 'median under 24h, p90 under 3 days (DORA elite: change lead time under a day)',
@@ -406,6 +452,7 @@ export const BENCHMARKS: Record<string, string> = {
   flaky: '0 repeat cases; under 1 flaky case per 10 gates; free retries under 1% of runs',
   issues: 'closed >= opened over the window; nothing severe older than a week',
   releases: 'at least one tagged release a week, on schedule',
+  plumbing: 'a small share that falls over time: most merges change the product, not the tooling that builds it',
 };
 
 export function scorecardRows(card: Scorecard): ScorecardRow[] {
@@ -416,7 +463,9 @@ export function scorecardRows(card: Scorecard): ScorecardRow[] {
   const by = (outcome: GateOutcome, kind?: GateKind) => gates.filter(g => g.outcome === outcome && (!kind || g.kind === kind)).length;
   const known = gates.filter(g => g.costUsd !== null);
   const knownUsd = known.reduce((s, g) => s + g.costUsd!, 0);
-  const trains = gates.filter(g => g.kind === 'train' && g.outcome !== 'cancelled');
+  const trainRed = new Map<string, boolean>();
+  for (const g of gates) if (g.kind === 'train' && g.outcome !== 'cancelled') trainRed.set(g.branch, trainRed.get(g.branch) || g.outcome === 'red');
+  const redTrains = [...trainRed.values()].filter(Boolean).length;
   const flakes = gates.reduce((s, g) => s + g.flakes, 0);
   const flakeUsd = gates.reduce((s, g) => s + g.flakeRerunUsd, 0);
   const retries = card.freeRuns.reduce((s, r) => s + (r.retries ?? 0), 0);
@@ -429,6 +478,8 @@ export function scorecardRows(card: Scorecard): ScorecardRow[] {
     const failed = (Array.isArray(what) ? what : [what]).find(w => unavailable(w));
     return { id, metric, value: failed ? unavailableText(failed) : value(), benchmark: BENCHMARKS[id]!, rule };
   };
+  const plumbing = card.plumbing;
+  const plumbingShare = () => (card.prs.length ? `${pct(plumbing!.prs.length, card.prs.length)} (${plumbing!.prs.length} of ${card.prs.length} merged PRs)` : 'n/a (no merges)');
   const paidFlakes = () => `${flakes} paid case(s) passed on their one rerun (rerun spend ${usd(flakeUsd)})${card.artifactErrors ? `; artifacts unreadable on ${card.artifactErrors} run(s)` : ''}`;
   const freeRetries = () => `${retries} free-suite retr${retries === 1 ? 'y' : 'ies'} in ${retryRuns} of ${card.freeRuns.length} runs${unreadableFree ? ` (${unreadableFree} unreadable)` : ''}${card.freeRunsSkipped ? `; ${card.freeRunsSkipped} reused main push(es) left out` : ''}${card.freeRunsNote ? `; ${card.freeRunsNote}` : ''}`;
   return [
@@ -444,12 +495,16 @@ export function scorecardRows(card: Scorecard): ScorecardRow[] {
       'completed runs of the gate workflow in the window; cost from the verdict artifact, else the PR verdict comment (one run per PR)'),
     row('cost_per_merge', 'Known gate cost per merged PR', ['gate runs', 'merged PRs'], () => (card.prs.length ? `${usd(knownUsd / card.prs.length)} (${gates.length - known.length} runs without a known cost)` : 'n/a (no merges)'),
       'known gate cost divided by merged PRs; unknown-cost runs make this a floor'),
-    row('red_train', 'Red-train rate', 'gate runs', () => `${pct(trains.filter(t => t.outcome === 'red').length, trains.length)} (${trains.filter(t => t.outcome === 'red').length} red of ${trains.length} trains; ${by('red', 'backstop')} red backstop, ${by('red', 'screen')} red screens)`,
-      `runs whose head branch starts with the train prefix, cancelled runs excluded; red means the run's conclusion was not success`),
+    row('red_train', 'Red-train rate', 'gate runs', () => `${pct(redTrains, trainRed.size)} (${redTrains} red of ${trainRed.size} trains; ${by('red', 'backstop')} red backstop, ${by('red', 'screen')} red screens)`,
+      'distinct head branches starting with the train prefix, each counted once; cancelled runs excluded, and a branch with only cancelled runs left out; a train is red when any of its non-cancelled runs did not succeed, even if a later rebuild did'),
     row('flaky', 'Flaky events', [], () => `${unavailable('gate runs') ? unavailableText('gate runs') : paidFlakes()}; ${unavailable('free retries') ? unavailableText('free retries') : freeRetries()}`,
       `flake-records artifacts of the newest ${card.artifactRunsRead} gate runs and flake-ledger artifacts of free runs on the base branch, reused main pushes left out`),
     row('issues', 'Issues opened / closed', 'issues', () => `${card.issuesOpened ?? 'n/a'} / ${card.issuesClosed ?? 'n/a'}`, 'GitHub search: created, closed inside the window'),
     row('releases', 'Releases cut', 'releases', () => `${card.releases.length}${card.releases.length ? ` (${card.releases.map(r => r.tag).join(', ')})` : ''}`, 'releases published inside the window, drafts excluded'),
+    plumbing
+      ? row('plumbing', 'Self-plumbing PR share', ['merged PRs', 'self-plumbing PRs'], plumbingShare,
+        `merged PRs whose every changed path (and a rename's old path) matches one of: ${plumbing.globs.map(g => `\`${g}\``).join(', ')}; a PR with any other path counts as product`)
+      : row('plumbing', 'Self-plumbing PR share', [], () => 'not configured (pass --plumbing-paths)', 'off by default; --plumbing-paths <glob,glob> counts a merged PR whose every changed path matches a glob'),
   ];
 }
 

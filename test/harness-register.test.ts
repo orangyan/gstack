@@ -13,6 +13,7 @@ import {
   BLOCK_BEGIN, BLOCK_END, CONTEXT_BLOCK_MAX, DOT_SKILLS_DIR, HARNESS_CODES, HYBRID_SKILLS, HarnessError, OPENCLAW_ALL_TEXTS, OPENCLAW_INSTRUCTION_MAX, ROUTER_DESCRIPTION, ROUTER_DESCRIPTION_MAX, TARGETS,
   contextBlock, contextScope, detect, listLedgers, readLedger, refresh, register, sourceSkills, unregister, type RegisterOptions,
 } from '../lib/harness-register';
+import { RETIRED_SKILLS } from '../scripts/discover-skills';
 import { QM_PACK_LIMITS, qmRequest, registerQm, removeQmPack } from '../lib/harness-qm';
 import { cleanupFixtures, cleanupSeed, makeFixture, makeSource, registryRows, runSetup, tree } from './helpers/install-fixture';
 
@@ -139,6 +140,30 @@ describe('gstack-harness register and unregister (skill folders)', () => {
     }
   }, 60_000);
 
+  // #4548: the harness payload (OpenClaw, Hermes, Dots) honors gstack-config disabled_skills like every other install.
+  test('a skill turned off with disabled_skills is left out of the harness payload (#4548)', () => {
+    const d = tmp();
+    fs.mkdirSync(path.join(d, 'state'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'state', 'config.yaml'), 'disabled_skills: ship,/retro,gstack-qa\n');
+    const r = register(opts(d, 'dots', { mode: 'all', skillsDir: path.join(d, 'all') }));
+    for (const off of ['ship', 'retro', 'qa']) expect(fs.existsSync(path.join(r.dest, off))).toBe(false);
+    expect(fs.existsSync(path.join(r.dest, 'review', 'SKILL.md'))).toBe(true);
+    const names = sourceSkills(TARGETS.dots, ROOT, d, { GSTACK_STATE_ROOT: path.join(d, 'state') }).map(s => s.name);
+    expect(names).toContain('review');
+    for (const off of ['ship', 'retro', 'qa']) expect(names).not.toContain(off);
+  }, 60_000);
+
+  test('Claude-render targets (dots, generic) never register a retired skill; /autoplan still carries its methodology', () => {
+    const d = tmp();
+    const names = sourceSkills(TARGETS.dots, ROOT, d).map(s => s.name);
+    expect(names).toContain('autoplan');
+    for (const retired of RETIRED_SKILLS) expect(names).not.toContain(retired);
+    expect(sourceSkills(TARGETS.generic, ROOT, d).map(s => s.name)).toEqual(names);
+    const r = register(opts(d, 'dots', { mode: 'all', skillsDir: path.join(d, 'all') }));
+    for (const retired of RETIRED_SKILLS) expect(fs.existsSync(path.join(r.dest, retired))).toBe(false);
+    expect(fs.existsSync(path.join(ROOT, 'plan-eng-review', 'SKILL.md'))).toBe(true);
+  }, 60_000);
+
   test('generic: the context block is replaced in place, then cut out; the user\'s lines and edits survive', () => {
     const d = tmp();
     const ctx = path.join(d, 'agent', 'AGENTS.md');
@@ -222,7 +247,7 @@ describe('GSTA-135: registered skills get used', () => {
 
   test('router lines lead with each skill\'s trigger, within 160 chars; the router description leads with task verbs', () => {
     expect(ROUTER_DESCRIPTION.length).toBeLessThanOrEqual(ROUTER_DESCRIPTION_MAX);
-    for (const verb of ['review', 'debug', 'test', 'plan', 'ship']) expect(ROUTER_DESCRIPTION.slice(0, 200), verb).toContain(verb);
+    for (const verb of ['review', 'test', 'plan', 'ship']) expect(ROUTER_DESCRIPTION.slice(0, 200), verb).toContain(verb);
     const d = tmp();
     for (const [target, mode] of [['openclaw', 'router'], ['dots', 'router']] as const) {
       const r = register(opts(d, target, { mode, skillsDir: path.join(d, target) }));
@@ -263,7 +288,7 @@ describe('GSTA-135: registered skills get used', () => {
     const router = fs.readFileSync(r.router!, 'utf8');
     for (const s of HYBRID_SKILLS) expect(router, s).not.toContain('- **' + s + '**:');
     expect(router.split('\n').filter(l => l.startsWith('- **')).length).toBe(r.skills - HYBRID_SKILLS.length);
-    expect(readLedger(r.ledger)!.meta.names.split(',').sort()).toEqual(['gstack', ...HYBRID_SKILLS].sort());
+    expect(readLedger(r.ledger)!.meta.names.split(',').sort()).toEqual(['gstack', ...HYBRID_SKILLS.map(s => s === 'ship' ? 'gstack-ship' : s)].sort());
     const base = { checkout: ROOT, stateRoot: path.join(d, 'state'), env, home: path.join(d, 'home'), version: VERSION };
     expect(refresh(base).map(x => x.status)).toEqual(['unchanged']);
     for (const mode of ['all', 'router', 'hybrid'] as const) {

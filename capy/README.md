@@ -1,6 +1,6 @@
 # gstack + Capy: the software factory
 
-gstack is a set of engineering skills: plan reviews, `/ship`, `/review`, `/qa`,
+gstack is a set of engineering skills: plan reviews, `/gstack-ship`, `/review`, `/qa`,
 evals. Capy runs agents in the cloud. It gives each thread its own machine, and it
 adds Captains that direct a crew of threads, a shared Drive, and automations. Put together, one
 person runs a team of agent engineers across several repositories, and the work
@@ -9,8 +9,8 @@ lands on main green, reviewed, and in the order he chose.
 This page is what we built, how the pieces fit, why we think it is the best way
 to run a software factory today, what we learned the hard way, and how Garry
 actually uses it. The step-by-step setup is in
-[docs/recommended-harness.md](../docs/recommended-harness.md); the controller's
-reference is [docs/captain.md](../docs/captain.md).
+[crew/docs/recommended-harness.md](../crew/docs/recommended-harness.md); the controller's
+reference is [crew/docs/captain.md](../crew/docs/captain.md).
 
 ## The numbers
 
@@ -47,19 +47,19 @@ Most of what made it work did not exist on day one. It came out of Garry's
 replies, one at a time, each turned into a rule and then into gstack itself:
 
 - "yes merge when green" became the Captain's standing merge approval, and then
-  [merge trains](../docs/captain.md#merge-trains): one paid gate covers up to
+  [merge trains](../crew/docs/captain.md#merge-trains): one paid gate covers up to
   five READY PRs, and the Captain merges them slot by slot at the exact head.
 - "you can just run the failed test again and note that it is flaky and we
   should have a flaky test fix pass every day" became the one-rerun rule and a
-  [daily flaky pass](../docs/captain.md#the-daily-flaky-pass) automation.
+  [daily flaky pass](../crew/docs/captain.md#the-daily-flaky-pass) automation.
 - "for each plan approval i want a before/after, why it matters, what caused us
   to work on this, and big decisions you had to make" became
-  `gstack-owner-brief` and [the three approval shapes](../docs/captain.md#approvals-three-shapes).
+  `gstack-owner-brief` and [the three approval shapes](../crew/docs/captain.md#approvals-three-shapes).
 - "also we should really be using the gstack ship skill before merging PRs"
   became the `SHIP_RECEIPT` every READY must carry at its head.
 - "When you make a new thread or take on new functionality can you remember to
   use gstack autoplan to make a plan for it and then eli5 for approval from me?"
-  became [Plan before build](../docs/captain.md#plan-before-build).
+  became [Plan before build](../crew/docs/captain.md#plan-before-build).
 - "Gstack should be the actual holder of how to do things not one off Capy
   files" is why all of the above lives in this repository, not in anyone's Drive.
 
@@ -73,7 +73,7 @@ flowchart LR
   C -->|brief| L2[Lane: build]
   C -->|brief| L3[Lane: fix wave]
   L1 -->|plain-English plan + rec| C
-  L2 -->|/ship receipt, READY at head| C
+  L2 -->|/gstack-ship receipt, READY at head| C
   L3 -->|READY| C
   C -->|train: one gate, up to 5 PRs| T[(Gate)]
   T -->|green| M[(main)]
@@ -97,7 +97,7 @@ morning, and the lanes built them in parallel. Reviews catch the expensive
 mistakes before code exists. One plan learned that 12 tasks were too few to
 prove anything, and another that its adapter needed a translator nobody had planned.
 
-**`/ship` before READY, merge on green.** A lane runs `/ship` at its final
+**`/gstack-ship` before READY, merge on green.** A lane runs `/gstack-ship` at its final
 pushed head. That runs the tests, a review sized to the diff, a cross-model
 voice where it matters, and writes a receipt bound to that head. The lane sends
 one unstamped READY and stops. The Captain batches READY PRs into a train,
@@ -106,8 +106,11 @@ reads one full gate, stamps versions at merge, and merges each PR with
 finding blocks only when it "would fail a test, break production, or lose data
 or secrets" (Garry's floor); the rest goes in the PR body.
 
-**Fix waves.** When main goes red, lanes hold `/ship`, one owner finds the root
-cause, and everyone merges main once. Deferred review findings and test-only
+**Go forward, don't stop and fix.** When one item goes bad (a page, a file, a
+test case), a lane sets it aside, keeps the rest moving, says what it set aside
+and repairs it afterwards. When main goes red, the change that broke it is
+reverted instead of every lane waiting on a root cause, and a blocking finding
+still stops the PR it is found in. Deferred review findings and test-only
 follow-ups get folded into one wave PR instead of one PR each. On one crew a
 single audit-pin fix cleared a main-wide red and ten PRs landed within the hour.
 
@@ -169,7 +172,7 @@ did it go on by default.
 5. **Don't merge main every time it moves.** Each merge recreates the
    CHANGELOG conflict and voids the receipt. Merge once, at your slot.
 6. **Size review to the diff.** A docs PR doesn't need a red team. Full-depth
-   review on small diffs is how `/ship` once cost about 50M tokens per
+   review on small diffs is how `/gstack-ship` once cost about 50M tokens per
    PR that needed the full test gate.
 7. **Keep threads small.** A long-lived parent context reached 1.36B tokens.
    Hand long steps to fresh children and read the token counter instead of
@@ -209,8 +212,8 @@ did it go on by default.
 
 ## Where to go next
 
-- [docs/recommended-harness.md](../docs/recommended-harness.md): set it up, day 0 to the first merged train.
-- [docs/captain.md](../docs/captain.md): the controller's reference (READY contract, trains, approvals, digest, flaky pass).
+- [crew/docs/recommended-harness.md](../crew/docs/recommended-harness.md): set it up, day 0 to the first merged train.
+- [crew/docs/captain.md](../crew/docs/captain.md): the controller's reference (READY contract, trains, approvals, digest, flaky pass).
 - [capy/skill/gstack/](skill/gstack/): the Capy skill every thread loads, its [factory.md](skill/gstack/factory.md) one-page summary of how crews work, and its [captain.md](skill/gstack/captain.md) for lanes.
 - [docs/why-gstack.md](../docs/why-gstack.md): the longer story behind gstack itself.
 
@@ -227,4 +230,4 @@ did it go on by default.
     of the 1,874 PRs and were created during the window, so it is volume, not a
     speedup. Capy threads were already writing most gstack PRs before the window
     (57 of the 65), so this measures the step to Captains, merge trains and
-    `/ship` before READY, not Capy against no agents. Measured 2026-10-29.
+    `/gstack-ship` before READY, not Capy against no agents. Measured 2026-10-29.

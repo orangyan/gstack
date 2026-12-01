@@ -19,6 +19,8 @@ const SAMPLES: Record<string, string> = {
   "github.pat": j("ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
   "github.oauth": j("gho_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
   "github.server": j("ghs_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
+  "github.user_to_server": j("ghu_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
+  "github.refresh": j("ghr_", "a1B2c3D4e5F6g7H8i9J0".repeat(3), "k1L2m3N4o5P6q7R8"),
   "github.fine_grained": j("github_pat_", "a1B2c3D4e5F6g7H8i9J0".repeat(4), "kL"),
   "gitlab.token": j("glpat-", "a1B2c3D4e5F6g7H8i9J0"),
   "groq.key": j("gsk_", "a1B2c3D4e5F6g7H8i9J0k1L2"),
@@ -31,7 +33,11 @@ const SAMPLES: Record<string, string> = {
   "anthropic.key": j("sk-ant-", "api03-a1B2c3D4e5F6g7H8i9J0k1L2"),
   "openai.key": j("sk-proj-", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4"),
   "sendgrid.key": j("SG.", "a1B2c3D4e5F6g7H8i9J0k1", ".", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V"),
+  "openrouter.key": j("sk-or-v1-", hex32, hex32),
   "stripe.secret": j("sk_live_", "a1B2c3D4e5F6g7H8i9J0k1L2"),
+  "stripe.restricted": j("rk_live_", "a1B2c3D4e5F6g7H8i9J0k1L2"),
+  "supabase.secret": j("sb_secret_", "tR4i6cyMIrYTE3s6OyHGHw_ppx2p6WK"),
+  "supabase.pat": j("sbp_", hex32, "9f8e7d6c"),
   "slack.token": j("xoxb-", "12345", "67890-a1B2c3D4e5F6"),
   "slack.webhook": j("https://hooks.slack.com/services/", "T0ABCDEFG/B0ABCDEFG/", "a1B2c3D4e5F6g7H8i9J0k1L2"),
   "discord.webhook": j("https://discord.com/api/webhooks/", "123456789012345678/", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4y5Z6a7B8c9D0e1F2"),
@@ -41,10 +47,14 @@ const SAMPLES: Record<string, string> = {
   "pem.private_key": j("-----BEGIN RSA ", "PRIVATE KEY-----"),
   "db.url_with_password": j("postgres://admin:", "Xk9pQ2vLm7Rt", "@db.acme.io/prod"),
   "creds.basic_auth_url": j("https://deploy:", "Xk9pQ2vLm7Rt", "@ci.acme.io/hook"),
+  "creds.basic_auth_url_reserved_host": j("https://deploy:", "Xk9pQ2vLm7Rt", "@ci.example.com/hook"),
   "stripe.publishable": j("pk_live_", "a1B2c3D4e5F6g7H8i9J0k1L2"),
   "google.api_key": j("AIza", "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"),
   "jwt": ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"].join("."),
   "env.kv": j("API_TOKEN=", "8Fk2pQ9vXz4wL7mN3rT6yB1cD5eG0hJ"),
+  "env.kv.rust": j('let api_token = "', "8Fk2pQ9vXz4wL7mN3rT6yB1cD5eG0hJ", '";'),
+  "env.kv.js": j('const api_token = "', "8Fk2pQ9vXz4wL7mN3rT6yB1cD5eG0hJ", '";'),
+  "env.kv.go": j('api_token := "', "8Fk2pQ9vXz4wL7mN3rT6yB1cD5eG0hJ", '"'),
   "auth.bearer": j("Authorization: Bearer ", "a1B2c3D4e5F6g7H8i9J0k1L2"),
   "pii.email": j("dana.whitfield@", "acmecorp.io"),
   "pii.phone.e164": j("+1415", "5552671"),
@@ -60,13 +70,15 @@ const SAMPLES: Record<string, string> = {
   "hygiene.todo": j("TO", "DO(dana)"),
 };
 
-const ids = (text: string) => scan(text, { repoVisibility: "public", processEnv: {} }).findings.map((f) => f.id);
+const ids = (text: string, sourcePath?: string) => scan(text, { repoVisibility: "public", processEnv: {}, ...(sourcePath ? { sourcePath } : {}) }).findings.map((f) => f.id);
+/** A pattern that reads only one language's files gets its sample under that file type. */
+const SAMPLE_PATHS: Record<string, string> = { "env.kv.js": "src/config.ts", "env.kv.go": "cmd/config.go" };
 const hunk = (body: string) => ["diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -0,0 +1 @@", body, ""].join("\n");
 
 describe("GST-543: a diff line prefix never hides a finding", () => {
   test("every pattern has a sample that reports bare", () => {
     expect(PATTERNS.map((p) => p.id).filter((id) => !SAMPLES[id])).toEqual([]);
-    expect(PATTERNS.filter((p) => !ids(SAMPLES[p.id]!).includes(p.id)).map((p) => p.id)).toEqual([]);
+    expect(PATTERNS.filter((p) => !ids(SAMPLES[p.id]!, SAMPLE_PATHS[p.id]).includes(p.id)).map((p) => p.id)).toEqual([]);
   });
 
   test("each sample still reports behind +, - and a space, and on an added line inside a hunk", () => {
@@ -74,7 +86,7 @@ describe("GST-543: a diff line prefix never hides a finding", () => {
     for (const p of PATTERNS) {
       const s = SAMPLES[p.id]!;
       for (const [label, text] of [["+", "+" + s], ["-", "-" + s], ["space", " " + s], ["hunk", hunk("+" + s)], ["indented hunk", hunk("+    " + s)], ["indented removed", hunk("-    " + s)], ["tab removed", hunk("-\t" + s)], ["combined ++", hunk("++" + s)], ["combined space+", hunk(" +  " + s)], ["combined +-", hunk("+-" + s)]] as const)
-        if (!ids(text).includes(p.id)) missed.push(`${p.id} (${label})`);
+        if (!ids(text, SAMPLE_PATHS[p.id]).includes(p.id)) missed.push(`${p.id} (${label})`);
     }
     expect(missed).toEqual([]);
   });

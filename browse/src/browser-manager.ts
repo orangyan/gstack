@@ -26,7 +26,9 @@ import { TabSession, type DeviceProfile, type RefEntry } from './tab-session';
 import { resolveChromiumProfile, cleanSingletonLocks, resolveConfig } from './config';
 import { ensureProjectProfile } from './chromium-profiles';
 import { launchWithXProtectHeal } from './xprotect-heal';
+import { explainSandboxFailure, sandboxBlockedByHost, shouldEnableChromiumSandbox } from './chromium-sandbox';
 import { DIRECT_PROXY_ARG, forcesDirect } from './proxy-config';
+import { assertPublicOnlyLaunch, WEBRTC_PROXIED_ONLY_ARG } from './public-only';
 import { readPidStartTime, shouldSpawnXvfb, spawnFreeXvfb, xvfbInstallHint, type XvfbHandle } from './xvfb';
 import { withCdpSession } from './cdp-bridge';
 import { applyDevice } from './device-emulation';
@@ -75,35 +77,7 @@ export function isCustomChromium(): boolean {
   return p.includes('GBrowser') || p.includes('gbrowser');
 }
 
-/**
- * Decide whether Playwright should request Chromium's sandbox.
- *
- * Returns false on Windows (Bun→Node→Chromium chain breaks the sandbox,
- * GitHub #276) and on Linux under root / CI / container (sandbox needs
- * unprivileged user namespaces, which are missing for root and typically
- * disabled in containers).
- *
- * When false, Playwright auto-adds --no-sandbox to the launch args — the
- * desired behavior in those environments. When true, Playwright does NOT
- * add --no-sandbox, which keeps Chromium's "unsupported command-line flag"
- * yellow infobar from appearing on every headed launch.
- *
- * The headless launch path also pushes an explicit '--no-sandbox' into args
- * when CI/CONTAINER/root is set; that push is now defensively redundant
- * (Playwright will add it anyway when this returns false) and harmless.
- */
-export function shouldEnableChromiumSandbox(): boolean {
-  if (process.platform === 'win32') return false;
-  // Explicit user override for Ubuntu/AppArmor and similar environments where
-  // unprivileged Chromium sandboxing is blocked even for normal users (the
-  // sandbox needs unprivileged user namespaces that the host policy denies,
-  // so /qa hangs without --no-sandbox). Setting GSTACK_CHROMIUM_NO_SANDBOX=1
-  // forces the sandbox off without changing the default for everyone else.
-  // See #1562.
-  if (process.env.GSTACK_CHROMIUM_NO_SANDBOX === '1') return false;
-  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-  return !(process.env.CI || process.env.CONTAINER || isRoot);
-}
+export { shouldEnableChromiumSandbox } from './chromium-sandbox';
 
 /**
  * Thrown by probePoisonedChromiumBundle() when it finds — and removes — a
@@ -372,6 +346,10 @@ export class BrowserManager {
   // points this at the local bridge (socks5://127.0.0.1:<bridgePort>); for
   // HTTP/HTTPS or unauth SOCKS5, it's the upstream URL directly.
   private proxyConfig: { server: string; bypass?: string; username?: string; password?: string } | null = null;
+  /** Public-only mode (#4812): the guard's (or trusted upstream's) proxy server, or null when off. */
+  private publicOnlyServer: string | null = null;
+  /** Public-only with the guard as Chromium's proxy (a SOCKS5 server there is always the guard), not a trusted HTTP(S) upstream. */
+  private publicOnlyGuarded = false;
   private pages: Map<number, Page> = new Map();
   private tabSessions: Map<number, TabSession> = new Map();
   private activeTabId: number = 0;
@@ -635,6 +613,19 @@ export class BrowserManager {
   }
 
   /**
+   * Public-only mode (#4812): pin the proxy server.ts just set as the only
+   * one every later launch may use (proxyLaunchArgs checks it).
+   */
+  setPublicOnly(): void {
+    this.publicOnlyServer = this.proxyConfig?.server ?? null;
+    this.publicOnlyGuarded = this.publicOnlyServer?.startsWith('socks5://') ?? false;
+  }
+
+  isPublicOnly(): boolean {
+    return this.publicOnlyServer !== null;
+  }
+
+  /**
    * Playwright passes a configured proxy explicitly as --proxy-server, so only
    * a session browse resolved to direct was exposed: `BROWSE_PROXY_URL=direct`
    * on a machine with HTTPS_PROXY set still routed every `goto` through that
@@ -643,6 +634,10 @@ export class BrowserManager {
    * would otherwise pick a proxy browse did not resolve (forcesDirect).
    */
   private proxyLaunchArgs(): string[] {
+    if (this.publicOnlyServer !== null) {
+      assertPublicOnlyLaunch(this.proxyConfig, this.publicOnlyServer);
+      return [WEBRTC_PROXIED_ONLY_ARG];
+    }
     return !this.proxyConfig && forcesDirect(process.env) ? [DIRECT_PROXY_ARG] : [];
   }
 
@@ -680,9 +675,8 @@ export class BrowserManager {
 
     // Docker/CI/root: Chromium sandbox requires unprivileged user namespaces which
     // are typically disabled in containers and are never available for the root
-    // user on Linux. Detect all three cases and add --no-sandbox automatically.
-    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-    if (process.env.CI || process.env.CONTAINER || isRoot) {
+    // user on Linux. Detect those cases and add --no-sandbox automatically.
+    if (sandboxBlockedByHost()) {
       launchArgs.push('--no-sandbox');
     }
 
@@ -726,7 +720,7 @@ export class BrowserManager {
         ...contextOptions,
         ...(executablePath ? { executablePath } : {}),
         ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
-      }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium);
+      }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium).catch(explainSandboxFailure);
       this.extensionContext = true;
       this.browser = this.context.browser();
       this.onBrowserDisconnected(this.browser, () => {
@@ -768,7 +762,7 @@ export class BrowserManager {
       ...(launchArgs.length > 0 ? { args: launchArgs } : {}),
       ...(executablePath ? { executablePath } : {}),
       ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
-    }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium);
+    }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium).catch(explainSandboxFailure);
 
     // Chromium disconnect → distinguish clean user-quit from crash. Both
     // events look identical to Playwright (one 'disconnected' fires), but
@@ -976,7 +970,7 @@ export class BrowserManager {
       ...(executablePath ? { executablePath } : {}),
       ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
       ignoreDefaultArgs: STEALTH_IGNORE_DEFAULT_ARGS,
-    }), { usesCustomExecutable: Boolean(executablePath) });
+    }), { usesCustomExecutable: Boolean(executablePath) }).catch(explainSandboxFailure);
     this.browser = this.context.browser();
     this.connectionMode = 'headed';
     this.intentionalDisconnect = false;
@@ -1946,6 +1940,7 @@ export class BrowserManager {
    */
   async restoreState(state: BrowserState): Promise<void> {
     if (!this.context) throw new Error('Browser not launched');
+    const startup = new Set(this.context.pages());
 
     // Restore cookies
     if (state.cookies.length > 0) {
@@ -2023,6 +2018,13 @@ export class BrowserManager {
 
     // If no pages were saved, create a blank one
     if (this.pages.size === 0) await this.newTab();
+
+    // A new persistent context (the headed handoff window) opens a blank tab of
+    // its own that no saved page maps to; close it, and only it (#4323).
+    const tracked = new Set(this.pages.values());
+    for (const stray of startup) {
+      if (!tracked.has(stray) && stray.url() === 'about:blank') await stray.close().catch(() => {});
+    }
     this.activeTabId = activeId ?? [...this.pages.keys()][0];
     const scope = this.tabScope.getStore();
     if (scope && !this.pages.has(this.resolveScopeTab(scope))) scope.tabId = scope.picked = this.activeTabId;
@@ -2181,6 +2183,7 @@ export class BrowserManager {
    *   If step 2 fails → return error, headless browser untouched
    */
   async handoff(message: string): Promise<string> {
+    if (this.publicOnlyServer !== null) throw new Error("public-only mode cannot hand off to the headed browser yet. fix: run 'browse disconnect' and start browse without --public-only or BROWSE_PUBLIC_ONLY to hand off");
     if (this.handoffPending) return this.handoffPending;
     this.handoffPending = this.promoteToHeaded(message);
     try { return await this.handoffPending; }
@@ -2280,7 +2283,7 @@ export class BrowserManager {
         ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
         ignoreDefaultArgs: STEALTH_IGNORE_DEFAULT_ARGS,
         timeout: 15000,
-      }), { usesCustomExecutable: Boolean(executablePath) });
+      }), { usesCustomExecutable: Boolean(executablePath) }).catch(explainSandboxFailure);
       if (this.closing) {
         await newContext.close().catch(() => {});
         throw new Error('Browser is shutting down');
@@ -2392,7 +2395,7 @@ export class BrowserManager {
   }
 
   getFailureHint(): string | null {
-    if (this.consecutiveFailures >= 3 && !this.isHeaded) {
+    if (this.consecutiveFailures >= 3 && !this.isHeaded && this.publicOnlyServer === null) {
       return `HINT: ${this.consecutiveFailures} consecutive failures. Consider using 'handoff' to let the user help.`;
     }
     return null;
@@ -2426,6 +2429,7 @@ export class BrowserManager {
     this.navigationGuards.set(page, guard);
     page.on('request', (req) => {
       if (!req.isNavigationRequest()) return;
+      if (this.publicOnlyGuarded && req.frame() !== page.mainFrame()) return; // #4812: the guard refuses a frame's connection; blanking the tab would let any page hide itself
       const check: Promise<void> = blockedNavigationReason(req.url()).then(async (reason) => {
         if (!reason || page.isClosed()) return;
         guard.blocked = reason;

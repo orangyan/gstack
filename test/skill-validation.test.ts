@@ -7,9 +7,9 @@ import * as os from 'os';
 import * as path from 'path';
 import { usePrivateStateRoot } from './helpers/private-state-root';
 import { expectMentions } from './helpers/prompt-structure';
-import { generateFailureRouting } from '../scripts/resolvers/preamble/generate-test-failure-triage';
 import { readShippedSkillRouting } from './helpers/shipped-skill-routing';
 import { readSkillStartup } from './helpers/skill-startup';
+import { PREFIXED_SKILLS, RETIRED_SKILLS } from '../scripts/discover-skills';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 
@@ -54,28 +54,6 @@ function readShipUnion(): string {
   return readSkillUnion('ship');
 }
 
-describe('CSO host permission boundary', () => {
-  test('grants no raw source, mutation, search, question, or Agent tools', () => {
-    const content = fs.readFileSync(path.join(ROOT, 'cso', 'SKILL.md'), 'utf-8');
-    const fmEnd = content.indexOf('\n---', 4);
-    const frontmatter = Bun.YAML.parse(content.slice(4, fmEnd)) as Record<string, unknown>;
-    const allowed = frontmatter['allowed-tools'];
-    expect(allowed).toEqual([
-      'Bash(~/.claude/skills/gstack/bin/gstack-cso-launcher *)',
-      'Bash(~/.claude/skills/gstack/bin/gstack-cso-launcher.exe *)',
-    ]);
-    for (const broad of ['Bash', 'Read', 'Grep', 'Glob', 'Write', 'Agent', 'WebSearch', 'AskUserQuestion']) expect(allowed).not.toContain(broad);
-  });
-
-  test('retains helper-only source access, sequential challenge, and honest host containment', () => {
-    const content = readSkillUnion('cso');
-    expect(content).toContain('Never use host `Read`/`Glob`/`Grep`');
-    expect(content).toContain('sequential challenge; independent agent unavailable');
-    expectMentions(content, [['do not', 'independent', 'reviewer']], 'content');
-    expectMentions(content, [['does not', 'containment', 'sandbox']], 'content');
-  });
-});
-
 function readCodexSkillUnion(skill: string): string {
   const dir = path.join(CODEX_OUT, '.agents', 'skills', `gstack-${skill}`);
   const sections = path.join(dir, 'sections');
@@ -94,7 +72,7 @@ describe('SKILL.md command validation', () => {
     const md = fs.readFileSync(path.join(ROOT, 'SKILL.md'), 'utf-8');
     expect(md).not.toContain('gstack browse: QA Testing'); // browse body removed
     expect(md).toContain('## Route first'); // router head present
-    expect(md).toContain('invoke `/investigate`'); // routing rules present
+    expect(md).toContain('invoke `/qa`'); // routing rules present
     const result = validateSkill(path.join(ROOT, 'SKILL.md'));
     expect(result.invalid).toHaveLength(0); // no INVALID browse commands
     expect(result.valid.length).toBe(0); // and no browse commands at all — it routes, not browses
@@ -331,7 +309,7 @@ describe('Update check preamble', () => {
     'ship/SKILL.md', 'review/SKILL.md',
     'plan-ceo-review/SKILL.md', 'plan-eng-review/SKILL.md',
     'retro/SKILL.md',
-    'office-hours/SKILL.md', 'investigate/SKILL.md',
+    'office-hours/SKILL.md',
     'plan-design-review/SKILL.md',
     'design-review/SKILL.md',
     'design-consultation/SKILL.md',
@@ -340,8 +318,6 @@ describe('Update check preamble', () => {
     'benchmark/SKILL.md',
     'land-and-deploy/SKILL.md',
     'setup-deploy/SKILL.md',
-    // CSO intentionally uses a private startup instead of the shared update,
-    // session, learning, checkpoint, and telemetry PREAMBLE.
   ];
 
   for (const skill of skillsWithUpdateCheck) {
@@ -683,7 +659,7 @@ describe('v0.4.1 preamble features', () => {
     'ship/SKILL.md', 'review/SKILL.md',
     'plan-ceo-review/SKILL.md', 'plan-eng-review/SKILL.md',
     'retro/SKILL.md',
-    'office-hours/SKILL.md', 'investigate/SKILL.md',
+    'office-hours/SKILL.md',
     'plan-design-review/SKILL.md',
     'design-review/SKILL.md',
     'design-consultation/SKILL.md',
@@ -691,8 +667,6 @@ describe('v0.4.1 preamble features', () => {
     'canary/SKILL.md',
     'land-and-deploy/SKILL.md',
     'setup-deploy/SKILL.md',
-    // CSO's private startup intentionally omits the generic AUQ/session/
-    // escalation PREAMBLE; its helper owns readiness and terminal state.
   ];
 
   const skillsWithPreamble = [...tier1Skills, ...tier2PlusSkills];
@@ -778,6 +752,17 @@ describe('office-hours skill structure', () => {
                            'Narrowest Wedge', 'Observation & Surprise', 'Future-Fit']) {
     test(`contains forcing question: ${question}`, () => expect(content).toContain(question));
   }
+
+  test('builder mode never gets the startup reality check, commitment or memo route (GST-3024)', () => {
+    const sections = path.join(ROOT, 'office-hours', 'sections');
+    const builder = fs.readFileSync(path.join(sections, 'phase-2b-builder-brainstorm.md'), 'utf-8');
+    for (const startupOnly of ['real outcome', 'paying user', 'KILL/CONTINUE', '--kill-check', 'decision memo', 'Demand Reality']) {
+      expect(builder).not.toContain(startupOnly);
+    }
+    expect(fs.readFileSync(path.join(sections, 'phase-2a-startup-diagnostic.md'), 'utf-8')).toContain('### Reality Check');
+    const skeleton = fs.readFileSync(path.join(ROOT, 'office-hours', 'SKILL.md'), 'utf-8');
+    expect(skeleton).toMatch(/learning, having fun → \*\*Builder mode\*\* \(Phase 2B\)/);
+  });
 
   // Builder mode questions
   test('contains builder brainstorming questions', () => {
@@ -889,14 +874,6 @@ describe('office-hours skill structure', () => {
   });
 });
 
-describe('investigate skill structure', () => {
-  const content = fs.readFileSync(path.join(ROOT, 'investigate', 'SKILL.md'), 'utf-8');
-  for (const section of ['Iron Law', 'How to work', 'Scope Lock',
-                          'DEBUG REPORT', '3-strike', 'BLOCKED']) {
-    test(`contains ${section}`, () => expect(content).toContain(section));
-  }
-});
-
 // Contributor mode was removed in v0.13.10.0 — replaced by operational self-improvement.
 // Tests for contributor mode preamble structure are no longer applicable.
 
@@ -969,8 +946,6 @@ describe('Completeness Principle in generated SKILL.md files', () => {
     'design-review/SKILL.md',
     'design-consultation/SKILL.md',
     'document-release/SKILL.md',
-    // CSO reports complete/partial/not-assessed from its own evidence contract
-    // and must not inherit the shared numerical completeness rubric.
   ];
 
   for (const skill of skillsWithPreamble) {
@@ -982,7 +957,7 @@ describe('Completeness Principle in generated SKILL.md files', () => {
   }
 
   test('Completeness Principle keeps compact scoring guidance in tier 2+ skills', () => {
-    // CSO is intentionally exempt; use a regular tier 2+ PREAMBLE consumer.
+    // Use a regular tier 2+ PREAMBLE consumer.
     const content = readSkillStartup(path.join(ROOT, 'review', 'SKILL.md'));
     expect(content).toContain('Completeness: X/10');
     expect(content).toContain('10 = all edge cases');
@@ -1592,7 +1567,7 @@ describe('Codex skill', () => {
     expectMentions(content, [['only', 'disabled', 'passes']], 'content');
     // Review log
     expect(content).toContain('adversarial-review');
-    expect(content).toContain('run-with-timeout --effort high ');
+    expect(content).toContain('gstack-outside-voice" run --runner codex-cli --pass adversarial --gate review --effort high ');
     expect(content).toContain('ADVERSARIAL REVIEW SYNTHESIS');
     // Large diff structured review still gated
     expectMentions(content, [['only', 'structured', 'review']], 'content');
@@ -1684,7 +1659,9 @@ describe('Codex skill', () => {
     //
     //   scoped   — `codex review --base <base>` with NO prompt argument. The
     //     scope comes from the CLI, which is the only thing that actually sets
-    //     it. This is what all three files now use.
+    //     it. Every site has since moved to `codex exec` with the diff written into
+    //     the prompt, because `codex review --base` cannot be asked for the
+    //     verdict line the gate reads; no rendered `codex review` call remains.
     //   broken   — prompt-only `codex review "<text>"` describing the diff
     //     range in prose. This parses, but the CLI falls back to *uncommitted
     //     working-tree* scope, so the review silently covers the wrong changes.
@@ -1698,7 +1675,11 @@ describe('Codex skill', () => {
       const content = rel === 'ship/SKILL.md' ? readShipUnion()
         : rel === 'review/SKILL.md' ? readSkillUnion('review')
         : readSkillUnion('codex');
-      expect(content).toMatch(/codex\s+review\s+--base\b/);
+      if (rel === 'review/SKILL.md') expect(content).toMatch(/gstack-outside-voice" run --runner codex-cli --pass structured .*--append-diff <base> /);
+      else {
+        expect(content).toMatch(/codex\s+exec\s+-\s/);
+        expect(content).toContain('git merge-base <base> HEAD');
+      }
       const offending: string[] = [];
       for (const line of content.split('\n')) {
         if (line.includes('`codex review`')) continue;
@@ -1725,7 +1706,7 @@ describe('Codex skill', () => {
     // Do NOT "restore" the boundary by putting a prompt argument back on a
     // scoped `codex review` call: that combination fails to parse, and
     // dropping the scope flag to make it parse silently reviews the wrong diff.
-    const boundaryLine = /do not read or execute any files under ~\/\.claude\/, ~\/\.agents\/, \.claude\/skills\/, or agents\//i;
+    const boundaryLine = /do not read or execute any files under ~\/\.claude\/, ~\/\.agents\/, \.claude\/skills\/, (or agents\/|\.agents\/, or any agents\/openai\.yaml\.)/i;
     for (const rel of ['codex/SKILL.md', 'review/SKILL.md', 'ship/SKILL.md']) {
       // ship's AND review's codex/adversarial boundary lines moved into sections/adversarial.md.
       const content = rel === 'ship/SKILL.md' ? readShipUnion()
@@ -1756,7 +1737,7 @@ describe('Skill trigger phrases', () => {
   // Excluded: root gstack (browser tool), gstack-upgrade (gstack-specific),
   // humanizer (text tool)
   const SKILLS_REQUIRING_TRIGGERS = [
-    'qa', 'qa-only', 'ship', 'review', 'investigate', 'office-hours',
+    'qa', 'qa-only', 'ship', 'review', 'office-hours',
     'plan-ceo-review', 'plan-eng-review', 'plan-design-review',
     'design-review', 'design-consultation', 'retro', 'document-release',
     'codex', 'browse', 'setup-browser-cookies', 'scrape',
@@ -1873,6 +1854,7 @@ describe('Doc inventory cross-check', () => {
       if (!entry.isDirectory()) continue;
       if (entry.name.startsWith('.')) continue;
       if (DOC_INVENTORY_EXCLUDE.has(entry.name)) continue;
+      if (RETIRED_SKILLS.includes(entry.name)) continue;
       const tmplPath = path.join(ROOT, entry.name, 'SKILL.md.tmpl');
       if (fs.existsSync(tmplPath)) dirs.push(entry.name);
     }
@@ -1884,7 +1866,8 @@ describe('Doc inventory cross-check', () => {
     const missing: string[] = [];
     for (const skill of discoverSkillDirs()) {
       // Match `/skill-name` as a token boundary.
-      if (!new RegExp(`/${skill}\\b`).test(agents)) missing.push(skill);
+      const invoked = PREFIXED_SKILLS.includes(skill) ? `gstack-${skill}` : skill;
+      if (!new RegExp(`/${invoked}\\b`).test(agents)) missing.push(skill);
     }
     expect(missing).toEqual([]);
   });
@@ -1916,6 +1899,7 @@ describe('Codex skill validation', () => {
       if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
       if (entry.name === 'codex') continue; // Unavailable on Codex
       if (entry.name === 'claude-code') continue; // Unavailable on Claude Code
+      if (RETIRED_SKILLS.includes(entry.name)) continue;
       if (fs.existsSync(path.join(ROOT, entry.name, 'SKILL.md.tmpl'))) {
         skills.push(entry.name);
       }
@@ -2033,34 +2017,27 @@ describe('Test failure triage in ship skill', () => {
   });
 });
 
-describe('Failure routing: verified cause → fix, unknown cause → bounded triage (#3157, #3158)', () => {
-  const rule = generateFailureRouting();
-  const unknownCause = rule.slice(rule.indexOf('**Cause unknown:** ') + '**Cause unknown:** '.length);
-
-  test('the router sends bug reports through the failure rule, not straight to /investigate', () => {
+describe('Bug reports: the router has no bug-fix route, other surfaces keep their bounded triage (GST-2873)', () => {
+  test('the router routes no bug report and carries no failure rule, so bug fixes run plain', () => {
     const router = fs.readFileSync(path.join(ROOT, 'SKILL.md'), 'utf-8');
-    expect(router).toContain(rule);
-    const bugRule = router.split('\n').find(line => line.startsWith('- User reports a bug'));
-    expect(bugRule).toContain('**Failures**');
-    expect(bugRule).not.toMatch(/→ invoke `\/investigate`$/);
+    expect(router.split('\n').some(line => line.startsWith('- User reports a bug'))).toBe(false);
+    expect(router).not.toContain('**Failures');
+    expect(router).not.toContain('**Cause supplied**');
+    expect(router).not.toContain('/investigate');
   });
 
-  test('the rule keeps the root-cause bar on both paths', () => {
-    expect(rule).toMatch(/\*\*Cause supplied\*\*[^\n]*one read-only check[^\n]*If it does not, invoke `\/investigate` before any further tracing or edit/);
-    expect(unknownCause).toMatch(/^make one read-only triage pass[^\n]*Do not reproduce, test hypotheses or search wider[^\n]*still unclear, invoke `\/investigate` before any broader diagnosis or edit\.$/);
-  });
-
-  test('the routing gstack offers for CLAUDE.md, and this repo\'s own, check the cause before /investigate', () => {
-    const bugRule = readShippedSkillRouting().rules.find(line => line.startsWith('- Bugs/errors'));
-    expect(bugRule).toMatch(/→ invoke \/investigate, unless one read-only check confirms the cause/);
+  test('the routing section gstack offered for CLAUDE.md, and this repo\'s own, fix bugs directly behind a cause check, with no failing-test-first step (gstack-evals#426)', () => {
+    const bugRule = readShippedSkillRouting().section.split('\n').find(line => line.startsWith('- Bugs/errors'));
+    expect(bugRule).toBe('- Bugs/errors → fix them directly: one read-only check of the cause, then fix it');
+    expect(bugRule).not.toContain('/investigate');
     expect(fs.readFileSync(path.join(ROOT, 'CLAUDE.md'), 'utf-8').split('\n')).toContain(bugRule!);
   });
 
   test('/ship fixes a pre-existing failure through the same bounded triage', () => {
     const tests = fs.readFileSync(path.join(ROOT, 'ship', 'sections', 'tests.md'), 'utf-8');
     const fixNow = tests.slice(tests.indexOf('**If "Investigate and fix now":**'), tests.indexOf('**If "Add as P0 TODO":**'));
-    expect(fixNow).toContain('- One read-only root-cause pass, then `/investigate` if unclear.');
-    expect(fixNow).not.toContain('/investigate mindset');
+    expect(fixNow).toContain('- One read-only root-cause pass. If the cause is still unclear, reproduce it with a focused failing test and trace it to the root cause before the fix.');
+    expect(fixNow).not.toContain('/investigate');
   });
 });
 
